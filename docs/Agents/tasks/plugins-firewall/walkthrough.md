@@ -23,6 +23,14 @@
 6. **Missing profiles:** `AddMissingChecks($FirewallProfile, $KnownProfiles, 'Firewall Profile {0}', 'Firewall profile not found', 'Unknown')`.
 7. **Empty result:** no profile on the host -> `UNKNOWN` `No firewall profile matches the given filter`.
 
+### Firewall rules (`-Rule`)
+
+1. **Scope:** profiles are only checked when `-FirewallProfile` is given or no `-Rule` is given, so `-Rule` alone checks rules only.
+2. **Query:** `MSFT_NetFirewallRule` with `PolicyStore = ActiveStore` and the properties `InstanceID`, `DisplayName`, `Enabled`, `Direction`, `Action`, `PolicyStoreSourceType`. It only runs when `-Rule` is given; a failure turns the whole check `UNKNOWN`.
+3. **Selection:** rules are sorted by display name and name. `-RuleDirection` drops rules of the other direction (they also do not count as found). A rule is selected when its name or its display name matches a `-Rule` pattern.
+4. **Check:** each selected rule becomes a container `Firewall Rule "<display name>" (<name>, <direction>)`, plus ` (Group Policy)` when `PolicyStoreSourceType` is `2`. It holds `<name> State` (1 Enabled / 0 Disabled, `Critical(1).CheckNotEqual()`, perfdata `<name>::ifw_firewall::enabled`) and `<name> Action` (`Translate(@{ 2 = 'Allow'; 3 = 'AllowBypass'; 4 = 'Block' })`, `Critical(@(2, 3))` or `Critical(@(4))`, `CheckNotIn()`, no perfdata).
+5. **Missing rules:** every pattern without a match among the names and display names of the selected direction becomes `UNKNOWN` `Firewall rule not found`.
+
 ## Runtime Flow
 
 `Invoke-IcingaCheckFirewall` -> `Get-IcingaWindowsInformation` (ActiveStore) -> `Get-IcingaWindowsInformation` (RSOP) -> per-profile `IcingaPlugin` leaves -> `AddMissingChecks` -> `Compile()` (console output on the main thread, `Private.Icinga.CheckResult` inside daemons) -> integer exit code.
@@ -37,7 +45,7 @@
 | `.\build\Invoke-ScriptAnalysis.ps1 -FailOn 'Warning'` | 0 build-breaking findings (24 advisory `TypeNotFound`, pre-existing) |
 | `.\build\Test-ModuleDaemonMemoryLeak.ps1` | No daemon memory leaks detected |
 | `.\build\Build-ModuleDocs.ps1 -Strict $true` | 0 violations |
-| `Tests/Invoke-IcingaCheckFirewall.Tests.ps1` | 12 passed, 0 failed |
+| `Tests/Invoke-IcingaCheckFirewall.Tests.ps1` | 20 passed, 0 failed (8 rule tests) |
 | `Tests/Get-IcingaWindowsInformation.Tests.ps1` | 16 passed, 0 failed (5 new) |
 | Live, Windows PowerShell 5.1.26100 and PowerShell 7.7.0 | `ActiveStore` 3 profiles, `RSOP` 0 rows (no firewall GPO on the notebook); plugin output identical on both |
 
@@ -45,17 +53,31 @@
 
 ```powershell
 PS> Invoke-IcingaCheckFirewall -Enabled -Verbosity 2
-[OK] Firewall Profiles: 3 Ok
+[OK] Firewall: 3 Ok
 \_ [OK] Firewall Profile Domain: 'Enabled' is ok
 \_ [OK] Firewall Profile Private: 'Enabled' is ok
 \_ [OK] Firewall Profile Public: 'Enabled' is ok
 | domain::ifw_firewall::enabled=1;;1;; private::ifw_firewall::enabled=1;;1;; public::ifw_firewall::enabled=1;;1;;
 
 PS> Invoke-IcingaCheckFirewall -FirewallProfile 'Domain', 'Foo' -Enabled -Verbosity 2
-[UNKNOWN] Firewall Profiles: 1 Unknown 1 Ok [UNKNOWN] Firewall Profile Foo
+[UNKNOWN] Firewall: 1 Unknown 1 Ok [UNKNOWN] Firewall Profile Foo
 \_ [OK] Firewall Profile Domain: 'Enabled' is ok
 \_ [UNKNOWN] Firewall Profile Foo: Firewall profile not found
 | domain::ifw_firewall::enabled=1;;1;;
+```
+
+Firewall rules on the development notebook (2026-12-02, PowerShell 7.7.0):
+
+```powershell
+PS> Invoke-IcingaCheckFirewall -Rule 'FPS-SpoolSvc-In-TCP-NoScope', 'Core Networking - DNS (UDP-Out)' -Verbosity 2
+[CRITICAL] Firewall: 1 Critical 3 Ok [CRITICAL] FPS-SpoolSvc-In-TCP-NoScope State
+\_ [OK] Firewall Rule "Core Networking - DNS (UDP-Out)" (CoreNet-DNS-Out-UDP, Outbound)
+   \_ [OK] CoreNet-DNS-Out-UDP State: 'Enabled' is ok
+   \_ [OK] CoreNet-DNS-Out-UDP Action: 'Allow' is ok
+\_ [CRITICAL] Firewall Rule "File and Printer Sharing (Spooler Service - RPC)" (FPS-SpoolSvc-In-TCP-NoScope, Inbound)
+   \_ [CRITICAL] FPS-SpoolSvc-In-TCP-NoScope State: 'Disabled' does not equal pattern 'Enabled'
+   \_ [OK] FPS-SpoolSvc-In-TCP-NoScope Action: 'Allow' is ok
+| corenetdnsoutudp::ifw_firewall::enabled=1;;1;; fpsspoolsvcintcpnoscope::ifw_firewall::enabled=0;;1;;
 ```
 
 On a host where a GPO enables the Domain profile (from the unit tests):

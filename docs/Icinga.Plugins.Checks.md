@@ -385,37 +385,47 @@ the return value; an Icinga command wrapper is expected to exit with it.
 
 *Public function*
 
-**Synopsis:** Check whether the Windows Firewall profiles are enabled or disabled
+**Synopsis:** Check the Windows Firewall profiles and firewall rules against their expected state
 
 #### Description
 
-Queries the MSFT_NetFirewallProfile CIM class (namespace root/StandardCimv2)
-once and builds a single IcingaPlugin container named 'Firewall Profiles'.
-Every selected profile (Domain, Private, Public) becomes a child check named
-'Firewall Profile <name>' that compares the profile state with the expected
-state and turns CRITICAL on a mismatch.
+Builds a single IcingaPlugin container named 'Firewall' with one child check per
+firewall profile and, when Rule is given, one child container per matching
+firewall rule.
 
-The expected state follows the legacy icinga-powershell-plugins check: with
-Enabled set every profile must be enabled, without it every profile must be
-disabled. FirewallProfile (aliased to Profile) selects the profiles to check,
-wildcards allowed; without it all profiles of the host are checked, while the
-legacy check silently checked none. Every given name without a match on the
-host is reported as UNKNOWN.
+Profiles: queries the MSFT_NetFirewallProfile CIM class (namespace
+root/StandardCimv2). Every selected profile (Domain, Private, Public) becomes a
+check named 'Firewall Profile <name>' that compares the profile state with the
+expected state and turns CRITICAL on a mismatch. With Enabled set every profile
+must be enabled, without it every profile must be disabled. FirewallProfile
+(aliased to Profile) selects the profiles, wildcards allowed; without it all
+profiles of the host are checked, unless only Rule is given. Every given profile
+name without a match on the host is reported as UNKNOWN.
 
-The state is read from the ActiveStore policy store, which holds the effective
-state merged from the local settings and every applied Group Policy. The legacy
-check read the local store only and missed profiles enforced by an Active
-Directory policy. A second query against the RSOP store finds the profiles whose
-state a Group Policy sets; their check name ends with ' (Group Policy)', so the
-output shows that the state cannot be changed locally. If the RSOP query fails,
-the check continues without that marker.
+Rules: queries the MSFT_NetFirewallRule CIM class once. Rule selects rules by
+their internal name (for example 'FPS-SpoolSvc-In-TCP-NoScope', identical in
+every Windows language) or their localized display name, wildcards allowed.
+RuleDirection narrows the match to inbound or outbound rules. Every matching
+rule becomes a container 'Firewall Rule "<display name>" (<name>, <direction>)'
+with a '<name> State' check (the rule must be enabled) and a '<name> Action'
+check (the rule must allow traffic, or block it with RuleAction 'Block';
+AllowBypass counts as Allow). A pattern that matches no rule is reported as UNKNOWN. Reading all rules
+takes about one to three seconds on a host with several hundred rules, so the
+rule query only runs when Rule is given.
 
-The CIM property is a GpoBoolean (0 False, 1 True, 2 NotConfigured): the output
-shows 'Disabled', 'Enabled' or 'NotConfigured', and NotConfigured never matches
-the expected state.
+Both queries read the ActiveStore policy store, which holds the effective state
+merged from the local settings and every applied Group Policy. A second query
+against the RSOP store finds the profiles whose state a Group Policy sets; rules
+carry their origin themselves. Profiles and rules that come from a Group Policy
+get ' (Group Policy)' appended to their check name, so the output shows that
+they cannot be changed locally. If the RSOP query fails, the profile checks
+continue without that marker.
 
-This plugin is Windows-only because it relies on the MSFT_NetFirewallProfile
-CIM class.
+The profile property is a GpoBoolean (0 False, 1 True, 2 NotConfigured): the
+output shows 'Disabled', 'Enabled' or 'NotConfigured', and NotConfigured never
+matches the expected state.
+
+This plugin is Windows-only because it relies on the NetSecurity CIM classes.
 
 #### Parameters
 
@@ -430,6 +440,24 @@ CIM class.
 | Name    | Type                                         | Description                                                           | Default |
 |---------|----------------------------------------------|-----------------------------------------------------------------------|---------|
 | Enabled | System.Management.Automation.SwitchParameter | Expect the profiles to be enabled; without it they must be disabled.  | False   |
+
+**`$Rule`**
+
+| Name | Type         | Description                                                                      | Default |
+|------|--------------|----------------------------------------------------------------------------------|---------|
+| Rule | System.Array | Firewall rules to check by name or display name, wildcards allowed. Empty: none. | @()     |
+
+**`$RuleDirection`**
+
+| Name          | Type          | Description                                                   | Default |
+|---------------|---------------|---------------------------------------------------------------|---------|
+| RuleDirection | System.String | Only match 'Inbound' or 'Outbound' rules; empty matches both. |         |
+
+**`$RuleAction`**
+
+| Name       | Type          | Description                                               | Default |
+|------------|---------------|-----------------------------------------------------------|---------|
+| RuleAction | System.String | Expected action of the matched rules: 'Allow' or 'Block'. | Allow   |
 
 **`$Verbosity`**
 
@@ -462,14 +490,29 @@ Expects the Domain and Private profiles to be enabled and lists both in the
 output.
 ```
 
+```powershell
+PS> Invoke-IcingaCheckFirewall -Rule 'Icinga for Windows*' -RuleDirection 'Inbound'
+
+Expects every inbound rule whose display name starts with 'Icinga for Windows'
+to exist, be enabled and allow traffic. No profile is checked.
+```
+
+```powershell
+PS> Invoke-IcingaCheckFirewall -Enabled -Rule 'FPS-SMB-In-TCP' -RuleAction 'Block'
+
+Expects all profiles to be enabled and the inbound SMB rule to block traffic.
+```
+
 #### Notes
 
-Windows-only. Reads the MSFT_NetFirewallProfile CIM class through
-Get-IcingaWindowsInformation with the PolicyStore options 'ActiveStore' and
-'RSOP'; standard users can read both. A failed ActiveStore query is reported as
-UNKNOWN with its reason. Perfdata labels are '<profile>::ifw_firewall::enabled' with the raw
-GpoBoolean value (0, 1 or 2). The integer exit code is the return value; an
-Icinga command wrapper is expected to exit with it.
+Windows-only. Reads the MSFT_NetFirewallProfile and MSFT_NetFirewallRule CIM
+classes through Get-IcingaWindowsInformation with the PolicyStore options
+'ActiveStore' and 'RSOP'; standard users can read both. A failed ActiveStore
+query is reported as UNKNOWN with its reason. Perfdata labels are
+'<profile>::ifw_firewall::enabled' with the raw GpoBoolean value (0, 1 or 2) and
+'<rule name>::ifw_firewall::enabled' with 1 for an enabled and 0 for a disabled
+rule. The integer exit code is the return value; an Icinga command wrapper is
+expected to exit with it.
 
 *Source: [src/Plugins/Checks/Public/Invoke-IcingaCheckFirewall.ps1](../src/Plugins/Checks/Public/Invoke-IcingaCheckFirewall.ps1)*
 

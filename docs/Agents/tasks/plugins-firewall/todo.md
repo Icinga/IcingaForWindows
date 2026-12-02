@@ -12,7 +12,13 @@
 - [x] Regenerated `docs/Icinga.Plugins.Checks.md`, `docs/Icinga.Tools.md` and `docs/index.md`.
 - [x] Added the changelog bullets and synchronized `docs/General/Roadmap.md`.
 
+- [x] Added the firewall rule check (`-Rule`, `-RuleDirection`, `-RuleAction`): matching by internal name or display name, one container per rule with `<name> State` / `<name> Action`, `AllowBypass` accepted as Allow, Group Policy marker from `PolicyStoreSourceType`, UNKNOWN for unmatched patterns, profiles skipped when only `-Rule` is given. Top-level container renamed from `Firewall Profiles` to `Firewall`.
+- [x] Added 8 rule tests to `Tests/Invoke-IcingaCheckFirewall.Tests.ps1` (20 tests in total) and verified the rule check live on Windows PowerShell 5.1 and PowerShell 7.
+
 ## Known Limitations & Technical Debt
+
+- [ ] Rules are matched by name only, not by port or protocol (that would need one `MSFT_NetProtocolPortFilter` association query per rule).
+- [ ] All rules are read on every run with `-Rule` (~1.5 to 2.8 s for ~500 rules); a WQL `LIKE` pre-filter could cut about one second.
 
 - [ ] The `(Group Policy)` marker is covered by unit tests only. The development notebook has no firewall GPO (`RSOP` returns no rows); verify on a domain-joined host with a firewall GPO.
 - [ ] Default inbound / outbound actions (`DefaultInboundAction`, `DefaultOutboundAction`) are not checked (out of scope for the 1:1 port).

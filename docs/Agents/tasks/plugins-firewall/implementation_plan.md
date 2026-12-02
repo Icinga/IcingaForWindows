@@ -36,6 +36,22 @@ Source: `analyze/icinga-powershell-plugins/plugins/Invoke-IcingaCheckFirewall.ps
 | Value & output | Raw GpoBoolean (`0`, `1`, `2`) with `Translate(@{ 0 = 'Disabled'; 1 = 'Enabled'; 2 = 'NotConfigured' })` | Numeric, graphable perfdata with readable output; `NotConfigured` never equals the expected state. |
 | Perfdata | `<profile>::ifw_firewall::enabled` | Same schema as every other ported plugin (`<index>::ifw_<plugin>::<label>`); the GPO marker only changes the check name, not the metric index. |
 
+### Firewall Rule Check (`-Rule`)
+
+Added on request after the first review round: the Icinga for Windows agent listens on TCP 5665, and a missing or disabled inbound rule silently breaks parent-initiated connections.
+
+| Topic | Decision | Rationale |
+| ----- | -------- | --------- |
+| Matching | `-Rule` patterns match the internal rule name (`InstanceID`, e.g. `FPS-SpoolSvc-In-TCP-NoScope`) **or** the display name, wildcards allowed (`Test-IcingaArrayFilter`) | Display names are localized ("Datei- und Druckerfreigabe ..." on German Windows) and not unique (117 duplicates out of 498 rules on the development notebook); internal names are stable across languages. |
+| Multiple matches | Every matching rule is its own container `Firewall Rule "<display name>" (<name>, <direction>)` | A disabled TCP/UDP or inbound/outbound sibling must not go unnoticed. `-RuleDirection 'Inbound' / 'Outbound'` narrows the match. |
+| Expected state | `<name> State` must be `Enabled`; `<name> Action` must be `Allow` (`AllowBypass` counts as Allow) or `Block` with `-RuleAction 'Block'` | Covers both "port must be open" and "service must be blocked". |
+| Leaf names | Leaves carry the rule name (`<name> State`, `<name> Action`) | The root summary header lists failing leaves by name only; a bare `State` would not identify the rule. |
+| Missing rules | `AddMissingChecks($Rule, <names + display names in the selected direction>, 'Firewall Rule {0}', 'Firewall rule not found', 'Unknown')` | Same pattern as profiles. |
+| Group Policy | `PolicyStoreSourceType = 2` in the `ActiveStore` result marks the rule with ` (Group Policy)` | The rule carries its origin, so no extra `RSOP` query is needed. |
+| Profiles vs. rules | Profiles are checked when `-FirewallProfile` is given or when no `-Rule` is given | `-Rule` alone must not turn CRITICAL because of the profile expectation (`-Enabled` absent means "expect disabled"). |
+| Cost | The rule query only runs with `-Rule`; all rules are read once and filtered locally | 498 rules took ~1.5 s (Windows PowerShell 5.1) to ~2.8 s (PowerShell 7). A WQL `LIKE` filter would save ~1 s but needs a wildcard-to-WQL translation for two properties; not worth it for now. Port-based matching is out of scope (one association query per rule). |
+| Perfdata | `<rule name>::ifw_firewall::enabled` with 1 / 0; the action has no perfdata | Graphable state without a second metric per rule. |
+
 ### Runspace & Threading
 
 * No class literals: the plugin uses `New-IcingaPlugin` and `Test-IcingaError`; `Get-IcingaWindowsInformation` resolves `IcingaError` through `'IcingaError' -as [type]` (`Tests/ClassLiteral.Tests.ps1`).
@@ -66,8 +82,17 @@ flowchart TD
     M --> C[Sort by Name, filter by -FirewallProfile]
     C --> D["New-IcingaPlugin 'Firewall Profile &lt;name&gt;[ (Group Policy)]'<br/>Critical(expected).CheckNotEqual()"]
     D --> F[AddMissingChecks -> UNKNOWN for unmatched names]
-    F --> G[Compile -> exit code + perfdata]
+    F --> H{-Rule given?}
+    H -->|no| G[Compile -> exit code + perfdata]
+    H -->|yes| I["Get-IcingaWindowsInformation<br/>MSFT_NetFirewallRule, ActiveStore"]
+    I -->|IcingaError| E
+    I --> J[Filter by direction, match name or display name]
+    J --> K["Container per rule:<br/>&lt;name&gt; State + &lt;name&gt; Action"]
+    K --> L[AddMissingChecks -> UNKNOWN for unmatched patterns]
+    L --> G
 ```
+
+The profile branch (`B` to `F`) only runs when `-FirewallProfile` is given or no `-Rule` is given.
 
 ## Verification Plan
 
