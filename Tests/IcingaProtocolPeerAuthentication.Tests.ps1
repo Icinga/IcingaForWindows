@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-Pester test suite for Icinga Protocol mutual TLS peer authentication and ProgramData hardening
+Pester test suite for Icinga Protocol mutual TLS peer authentication
 
 .DESCRIPTION
 Validates the authentication gate of the Icinga Protocol listener and connector
-(Test-TlsPeerCertificate, Open-SSLStream -RequirePeerCertificate,
-Get-IcingaProtocolCACertificate, Import-IcingaCertAuthority) and the ProgramData
-ACL hardening (Protect-ModuleDirectory).
+(Test-TlsPeerCertificate, Open-SSLStream -RequirePeerCertificate) and how
+Get-IcingaProtocolCACertificate finds the Icinga CA: in the Windows certificate
+store first, with ca.crt as fallback and as the only source on Linux and macOS.
 
 The handshake tests run a real TLS 1.2 handshake over 127.0.0.1: the server side
 is the module code (Update-TCPConnection -> Open-SSLStream) running on the
@@ -16,9 +16,10 @@ a CA-signed peer with a non-endpoint CN are rejected during the handshake,
 while a CA-signed configured endpoint is accepted.
 
 .NOTES
-Executed via build/Invoke-ModuleTests.ps1 using Pester 5.0+. The ACL test of
-Protect-ModuleDirectory requires an elevated Windows session and is skipped
-otherwise.
+Executed via build/Invoke-ModuleTests.ps1 using Pester 5.0+. The certificate
+store tests run on Windows only and use Cert:\CurrentUser\My in place of
+Cert:\LocalMachine\Root, so they need no elevation; every certificate they add
+is removed again.
 
 SPDX-FileCopyrightText: 2026 Icinga GmbH <https://icinga.com>
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -29,10 +30,6 @@ if (-not (Get-Module -Name 'IcingaForWindows')) {
 }
 
 [bool]$script:IsWindowsHost = ($null -ne $env:ProgramData -and [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT);
-[bool]$script:IsElevated    = $false;
-if ($script:IsWindowsHost) {
-    $script:IsElevated = ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator);
-}
 
 Describe 'Icinga Protocol Peer Authentication' {
     BeforeAll {
@@ -304,12 +301,15 @@ Describe 'Icinga Protocol Peer Authentication' {
 
     Context 'Icinga CA trust anchor (ca.crt)' {
         BeforeEach {
-            $env:ProgramData = Join-Path -Path $TestDrive -ChildPath ([System.Guid]::NewGuid().ToString());
+            $env:ProgramData                          = Join-Path -Path $TestDrive -ChildPath ([System.Guid]::NewGuid().ToString());
             New-Item -Path $env:ProgramData -ItemType Directory -Force | Out-Null;
+            # The ca.crt source is the only one on Linux and macOS
+            $Global:IcingaForWindows.Protected.OSType = 'Linux';
         }
 
         AfterEach {
-            $env:ProgramData = $script:OriginalProgramData;
+            $env:ProgramData                          = $script:OriginalProgramData;
+            $Global:IcingaForWindows.Protected.OSType = $script:OriginalOsType;
         }
 
         It 'returns $null (50026) when ca.crt does not exist' {
@@ -326,79 +326,100 @@ Describe 'Icinga Protocol Peer Authentication' {
             $Loaded | Should -BeNullOrEmpty;
         }
 
-        It 'writes ca.crt via Import-IcingaCertAuthority on every OS and loads the same CA back' {
-            $Global:IcingaForWindows.Protected.OSType = 'Linux';
-            try {
-                Import-IcingaCertAuthority -Certificate (ConvertTo-TestPem -Certificate $script:IcingaCA) | Out-Null;
-                $Loaded = & $script:IcingaModule { Get-IcingaProtocolCACertificate; };
+        It 'loads the ca.crt written by Import-IcingaCertAuthority (UTF-8 with byte order mark)' {
+            Import-IcingaCertAuthority -Certificate (ConvertTo-TestPem -Certificate $script:IcingaCA) | Out-Null;
+            $Loaded = & $script:IcingaModule { Get-IcingaProtocolCACertificate; };
 
-                $Loaded            | Should -Not -BeNullOrEmpty;
-                $Loaded.Thumbprint | Should -Be $script:IcingaCA.Thumbprint;
-                $Loaded.HasPrivateKey | Should -BeFalse;
-                $Loaded.Dispose();
-            } finally {
-                $Global:IcingaForWindows.Protected.OSType = $script:OriginalOsType;
-            }
-        }
-
-        It 'never overwrites ca.crt with an invalid payload' {
-            $Global:IcingaForWindows.Protected.OSType = 'Linux';
-            try {
-                Import-IcingaCertAuthority -Certificate (ConvertTo-TestPem -Certificate $script:IcingaCA) | Out-Null;
-                { Import-IcingaCertAuthority -Certificate 'garbage' } | Should -Throw;
-
-                $Loaded = & $script:IcingaModule { Get-IcingaProtocolCACertificate; };
-                $Loaded.Thumbprint | Should -Be $script:IcingaCA.Thumbprint;
-                $Loaded.Dispose();
-            } finally {
-                $Global:IcingaForWindows.Protected.OSType = $script:OriginalOsType;
-            }
+            $Loaded               | Should -Not -BeNullOrEmpty;
+            $Loaded.Thumbprint    | Should -Be $script:IcingaCA.Thumbprint;
+            $Loaded.HasPrivateKey | Should -BeFalse;
+            $Loaded.Dispose();
         }
     }
 
-    Context 'Protect-ModuleDirectory' {
-        It 'skips non-Windows hosts (62)' {
-            $Global:IcingaForWindows.Protected.OSType = 'Linux';
+    Context 'Icinga CA trust anchor (Windows certificate store)' {
+        BeforeEach {
+            $env:ProgramData                          = Join-Path -Path $TestDrive -ChildPath ([System.Guid]::NewGuid().ToString());
+            New-Item -Path $env:ProgramData -ItemType Directory -Force | Out-Null;
+            $Global:IcingaForWindows.Protected.OSType = 'Windows';
+        }
+
+        AfterEach {
+            $env:ProgramData                          = $script:OriginalProgramData;
+            $Global:IcingaForWindows.Protected.OSType = $script:OriginalOsType;
+        }
+
+        # Cert:\CurrentUser\My stands in for Cert:\LocalMachine\Root: it needs no elevation and, unlike the
+        # CurrentUser Root store, adding a certificate does not open a confirmation dialog
+        It 'loads the Icinga CA from the store, ignores other subjects and returns no private key' -Skip:(-not $script:IsWindowsHost) {
+            $Store     = [System.Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser');
+            $Unrelated = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($script:AgentCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert));
+            $Store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite);
+
             try {
-                (& $script:IcingaModule { Protect-ModuleDirectory -Path 'unused'; }) | Should -Be 62;
+                $Store.Add($script:CAPublicOnly);
+                $Store.Add($Unrelated);
+
+                $Loaded = & $script:IcingaModule { Get-IcingaProtocolCACertificate -StoreName 'My' -StoreLocation 'CurrentUser'; };
+
+                $Loaded               | Should -Not -BeNullOrEmpty;
+                $Loaded.Thumbprint    | Should -Be $script:IcingaCA.Thumbprint;
+                $Loaded.HasPrivateKey | Should -BeFalse;
+                $Loaded.Dispose();
             } finally {
-                $Global:IcingaForWindows.Protected.OSType = $script:OriginalOsType;
+                $Store.Remove($script:CAPublicOnly);
+                $Store.Remove($Unrelated);
+                $Store.Close();
+                $Store.Dispose();
+                $Unrelated.Dispose();
             }
         }
 
-        It 'removes BUILTIN\Users access, resets child ACLs and removes planted links (60)' -Skip:(-not ($script:IsWindowsHost -and $script:IsElevated)) {
-            [string]$Root     = Join-Path -Path $TestDrive -ChildPath 'IcingaForWindowsAcl';
-            [string]$Binaries = Join-Path -Path $Root -ChildPath 'Binaries';
-            [string]$Planted  = Join-Path -Path $Binaries -ChildPath 'check_planted.ps1';
-            [string]$Outside  = Join-Path -Path $TestDrive -ChildPath 'OutsideTarget';
-            [string]$Junction = Join-Path -Path $Binaries -ChildPath 'link';
+        It 'prefers a valid Icinga CA over an expired one and the newest among valid ones' -Skip:(-not $script:IsWindowsHost) {
+            $Store   = [System.Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser');
+            $OlderCA = New-TestCertificate -Subject 'Icinga CA' -IsCA -NotBeforeDays -120 -NotAfterDays 365;
+            $Expired = New-TestCertificate -Subject 'Icinga CA' -IsCA -NotBeforeDays -10 -NotAfterDays -1;
+            $Older   = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($OlderCA.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert));
+            $Stale   = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($Expired.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert));
+            $Store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite);
 
-            New-Item -Path $Binaries -ItemType Directory -Force | Out-Null;
-            New-Item -Path $Outside -ItemType Directory -Force | Out-Null;
-            Set-Content -Path $Planted -Value 'exit 0';
-            Set-Content -Path (Join-Path -Path $Outside -ChildPath 'keep.txt') -Value 'keep';
-            New-Item -Path $Junction -ItemType Junction -Value $Outside | Out-Null;
+            try {
+                $Store.Add($Older);
+                $Store.Add($Stale);
+                $Store.Add($script:CAPublicOnly);
 
-            # Simulate the default C:\ProgramData behavior: an explicit Users write ACE on the planted file
-            $UsersSid         = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null);
-            $FileAcl          = Get-Acl -LiteralPath $Planted;
-            $FileAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($UsersSid, 'Modify', 'Allow'));
-            Set-Acl -LiteralPath $Planted -AclObject $FileAcl;
+                $Loaded = & $script:IcingaModule { Get-IcingaProtocolCACertificate -StoreName 'My' -StoreLocation 'CurrentUser'; };
 
-            (& $script:IcingaModule { param ($Root); Protect-ModuleDirectory -Path $Root; } $Root) | Should -Be 60;
-
-            $AdminSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null);
-            $RootAcl  = Get-Acl -LiteralPath $Root;
-            $RootAcl.AreAccessRulesProtected | Should -BeTrue;
-
-            foreach ($Item in @($Root, $Binaries, $Planted)) {
-                $ItemAcl = Get-Acl -LiteralPath $Item;
-                $ItemAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value | Should -Be $AdminSid.Value;
-                @($ItemAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $UsersSid.Value; }).Count | Should -Be 0;
+                $Loaded.Thumbprint | Should -Be $script:IcingaCA.Thumbprint;
+                $Loaded.Dispose();
+            } finally {
+                foreach ($Cert in @($Older, $Stale, $script:CAPublicOnly)) {
+                    $Store.Remove($Cert);
+                }
+                $Store.Close();
+                $Store.Dispose();
+                foreach ($Cert in @($OlderCA, $Expired, $Older, $Stale)) {
+                    $Cert.Dispose();
+                }
             }
+        }
 
-            (Test-Path -LiteralPath $Junction) | Should -BeFalse;
-            (Test-Path -LiteralPath (Join-Path -Path $Outside -ChildPath 'keep.txt')) | Should -BeTrue;
+        It 'falls back to ca.crt when the store is not available' -Skip:(-not $script:IsWindowsHost) {
+            [string]$CertDir = & $script:IcingaModule { Get-ModuleCertificateDirectory; };
+            New-Item -Path $CertDir -ItemType Directory -Force | Out-Null;
+            Set-Content -Path (Join-Path -Path $CertDir -ChildPath 'ca.crt') -Value (ConvertTo-TestPem -Certificate $script:IcingaCA);
+
+            # OpenExistingOnly: a store which does not exist fails to open and is never created
+            $Loaded          = & $script:IcingaModule { Get-IcingaProtocolCACertificate -StoreName 'IcingaForWindowsPesterMissing' -StoreLocation 'CurrentUser'; };
+
+            $Loaded            | Should -Not -BeNullOrEmpty;
+            $Loaded.Thumbprint | Should -Be $script:IcingaCA.Thumbprint;
+            $Loaded.Dispose();
+        }
+
+        It 'returns $null (50026) when neither the store nor ca.crt hold the Icinga CA' -Skip:(-not $script:IsWindowsHost) {
+            $Loaded = & $script:IcingaModule { Get-IcingaProtocolCACertificate -StoreName 'IcingaForWindowsPesterMissing' -StoreLocation 'CurrentUser'; };
+            $Loaded | Should -BeNullOrEmpty;
         }
     }
 }

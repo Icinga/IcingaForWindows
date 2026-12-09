@@ -29,9 +29,8 @@ Reads module configuration, loads the PFX certificate, initializes global runtim
 structures and starts all protocol worker, listener and connector threads.
 
 .NOTES
-Re-applies Protect-ModuleDirectory on every start, so the ProgramData tree stays
-restricted to SYSTEM and administrators (requires an elevated service account).
-Requires the Icinga CA as ca.crt (Import-IcingaCertAuthority); without it every
+Requires the Icinga CA (Import-IcingaCertAuthority: Cert:\LocalMachine\Root on
+Windows with ca.crt as fallback, ca.crt on Linux and macOS); without it every
 Icinga Protocol connection is rejected.
 Requires read access to the PFX certificate file under the module certificate directory.
 The PFX is loaded without an explicit password; ensure it is not password-protected.
@@ -44,10 +43,6 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #>
 function New-IcingaAgentEnvironment()
 {
-    # Re-apply the restricted ProgramData ACL on every agent start, so the Binaries directory and ca.crt
-    # stay writable only for LocalSystem and administrators even if the tree was created or modified manually
-    Protect-ModuleDirectory | Out-Null;
-
     # Read connection configuration
     $ConnectionConfig = Read-IcingaProtocolConnection;
 

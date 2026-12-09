@@ -42,7 +42,7 @@ Starts the socket reader for an outbound client connection and sends the initial
 Every connection is mutually authenticated before any data is read: the remote
 certificate must chain up to the Icinga CA (Get-IcingaProtocolCACertificate) and
 its common name must be a configured endpoint name (incoming connections) or the
-dialed endpoint name (outgoing connections). Without ca.crt or configured
+dialed endpoint name (outgoing connections). Without an Icinga CA or configured
 endpoints, every connection is closed (fail closed).
 Incoming connections arrive with a HandshakeId from the listener: the slot is
 released right after the handshake (successful or not), and the listener closes

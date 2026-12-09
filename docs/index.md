@@ -1,6 +1,6 @@
 # Icinga for Windows API Reference
 
-*Auto-generated on 2026-12-09 12:09:33.*
+*Auto-generated on 2026-12-09 14:36:59.*
 
 | Component | Public functions | Private helpers |
 |-----------|------------------|-----------------|
@@ -21,12 +21,12 @@
 | [Icinga.Plugins.Provider.FileSystem](Icinga.Plugins.Provider.FileSystem.md) | 0 | 1 |
 | [Icinga.Plugins.Provider.Process](Icinga.Plugins.Provider.Process.md) | 0 | 1 |
 | [Icinga.Plugins.Provider.ScheduledTask](Icinga.Plugins.Provider.ScheduledTask.md) | 0 | 1 |
-| [Icinga.Security](Icinga.Security.md) | 0 | 8 |
+| [Icinga.Security](Icinga.Security.md) | 0 | 7 |
 | [Icinga.Tools](Icinga.Tools.md) | 8 | 14 |
 
 ## Totals
 
 - Components: 19
-- Documented functions: 204
+- Documented functions: 203
 - Public: 43
-- Private: 161
+- Private: 160

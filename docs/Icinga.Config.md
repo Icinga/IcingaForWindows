@@ -25,11 +25,6 @@ emits ConfigPresent via Write-FunctionReturnValue and returns its mapped numeric
 return code; otherwise it creates the directory, emits ConfigMissing and returns
 its mapped numeric return code.
 
-Before creating the directories, Protect-ModuleDirectory restricts the
-Icinga for Windows ProgramData root to LocalSystem, BUILTIN\Administrators and
-the executing account, so non-administrative users cannot place executables
-into the Binaries directory (local privilege escalation).
-
 #### Outputs
 
 System.Int32 -- Mapped numeric return code from Write-FunctionReturnValue for

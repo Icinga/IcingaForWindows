@@ -134,33 +134,6 @@ function Set-InternalExitCodes()
             'Severity' = 'Error';
             'Area'     = 'Security'
         };
-        'ModuleDirectoryProtected' = @{
-            'Code'        = 60;
-            'Message'     = 'The Icinga for Windows ProgramData directory tree has been protected with a restricted access control list';
-            'Severity'    = 'Info';
-            'Area'        = 'Security';
-            'Description' = 'Inheritance was disabled on the Icinga for Windows ProgramData root, access was restricted to LocalSystem, BUILTIN\Administrators and the executing account, and ownership plus inherited permissions were reset on every child item.';
-        };
-        'ModuleDirectoryProtectFailed' = @{
-            'Code'        = 61;
-            'Message'     = 'Failed to protect the Icinga for Windows ProgramData directory tree';
-            'Severity'    = 'Error';
-            'Area'        = 'Security';
-            'Description' = 'The restricted access control list could not be applied to the Icinga for Windows ProgramData root or one of its child items. Non-administrative users may still be able to place files into the Binaries directory which are executed by the Icinga for Windows service account. Run the installer or the agent from an elevated session.';
-        };
-        'ModuleDirectoryProtectSkipped' = @{
-            'Code'     = 62;
-            'Message'  = 'Skipped protecting the Icinga for Windows ProgramData directory tree on a non-Windows host';
-            'Severity' = 'Debug';
-            'Area'     = 'Security';
-        };
-        'ModuleDirectoryReparsePointRemoved' = @{
-            'Code'        = 63;
-            'Message'     = 'Removed an unexpected reparse point (symbolic link or junction) from the Icinga for Windows ProgramData directory tree';
-            'Severity'    = 'Warning';
-            'Area'        = 'Security';
-            'Description' = 'The Icinga for Windows ProgramData tree must not contain symbolic links or junctions, as they could redirect check binaries or configuration files to locations controlled by non-administrative users. Only the link itself was removed, never its target.';
-        };
         'CommandNotFound' = @{
             'Code'     = 40;
             'Message'  = 'The specified command was not found on this system';
@@ -1484,14 +1457,14 @@ function Set-InternalExitCodes()
             'Message'     = 'The Icinga CA certificate required to authenticate Icinga peers was not found';
             'Severity'    = 'Error';
             'Area'        = 'IcingaProtocol';
-            'Description' = 'Icinga for Windows authenticates every Icinga Protocol peer against the Icinga CA stored as ca.crt inside the Certificates directory. Import the CA with Import-IcingaCertAuthority. Until then, all incoming and outgoing Icinga Protocol connections are rejected.';
+            'Description' = 'Icinga for Windows authenticates every Icinga Protocol peer against the Icinga CA (subject CN=Icinga CA). On Windows it is read from Cert:\LocalMachine\Root with ca.crt inside the Certificates directory as fallback, on Linux and macOS from ca.crt. Import the CA with Import-IcingaCertAuthority. Until then, all incoming and outgoing Icinga Protocol connections are rejected.';
         };
         'IcingaCACertificateLoadFailed' = @{
             'Code'        = 50027;
             'Message'     = 'The Icinga CA certificate could not be loaded';
             'Severity'    = 'Error';
             'Area'        = 'IcingaProtocol';
-            'Description' = 'The ca.crt file inside the Certificates directory is not a valid PEM or DER encoded X.509 certificate. Re-import the CA with Import-IcingaCertAuthority.';
+            'Description' = 'No Icinga CA was found in the certificate store, and the ca.crt file inside the Certificates directory is not a valid PEM or DER encoded X.509 certificate. Re-import the CA with Import-IcingaCertAuthority.';
         };
         'IcingaCACertificateLoaded' = @{
             'Code'     = 50028;

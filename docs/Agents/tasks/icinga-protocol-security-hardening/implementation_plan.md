@@ -1,23 +1,24 @@
-# Implementation Plan -- Icinga Protocol Mutual TLS & ProgramData ACL Hardening (`icinga-protocol-security-hardening`)
+# Implementation Plan -- Icinga Protocol Mutual TLS & Handshake Limits (`icinga-protocol-security-hardening`)
 
 Branch: `security/security-fix` (from `main`). The task folder is named after the scope rather than the generic branch slug.
 
 ## 1. Problem Statement & Objectives
 
-A security review of the Icinga Protocol stack identified two exploitable weaknesses:
+A security review of the Icinga Protocol stack identified an exploitable weakness:
 
 | ID | Weakness | Impact |
 |----|----------|--------|
 | V1 | The Icinga Protocol listener (`Start-IcingaProtocolListener`, default `0.0.0.0:5665`) called `SslStream.AuthenticateAsServer($Cert, $false, ...)` without requesting a client certificate and without a `RemoteCertificateValidationCallback`. `Start-IcingaProtocolWorker` dispatches `event::ExecuteCommand` and `pki::UpdateCertificate` without any sender check. | Any host able to reach the port completes the TLS handshake anonymously and can execute `Invoke-IcingaCheck*` plugins or approved `Binaries` as the agent account, receiving the output; it can also replace the node certificate. |
-| V2 | `$env:ProgramData\IcingaForWindows` (including `Binaries`) inherits the default `C:\ProgramData` ACL, which allows `BUILTIN\Users` to create files and folders in every subdirectory (`CREATOR OWNER` gains full control over them). | Any local user can place an executable or `.ps1` into `Binaries`, which the agent executes with its own (typically `SYSTEM`) privileges: local privilege escalation. The same applies to `ca.crt` and configuration files. |
 
 Objectives:
 
 1. Reject every Icinga Protocol peer which does not present a certificate signed by the Icinga CA whose Common Name is a configured endpoint -- **during the TLS handshake**, before any JSON-RPC byte is parsed.
-2. Validate the parent certificate on outgoing connections with the same rules (CA + CN = dialed endpoint) without relying on the Windows trust store.
+2. Validate the parent certificate on outgoing connections with the same rules (CA + CN = dialed endpoint) without trusting any other root of the Windows trust store.
 3. Fail closed when no CA or no endpoint is configured.
 4. Keep the REST API behavior unchanged (anonymous TLS, access control on HTTP level).
-5. Restrict the ProgramData tree to `SYSTEM`, `BUILTIN\Administrators` and the executing account, and neutralize items planted before hardening.
+5. Keep existing installations working: the Icinga CA stays where `Import-IcingaCertAuthority` already puts it.
+
+Out of scope: permissions of the `ProgramData\IcingaForWindows` tree. They are set once by the installer, which runs elevated (see section 2.4).
 
 ## 2. Architecture & Design Decisions
 
@@ -28,19 +29,14 @@ Objectives:
 * **Callback runspace semantics.** The callback runs synchronously on the thread calling `AuthenticateAs*()` (the socket reader runspace), so it has a `DefaultRunspace` and resolves `$PeerCACertificate` / `$AllowedPeerNames` from the `Open-SSLStream` scope. This is proven by the loopback handshake tests on PowerShell 5.1 and 7. If the callback ever threw, the handshake would fail -- the design fails closed.
 * **Chain validation without the system trust store (`Test-TlsPeerCertificate`).** `X509Chain` with `ExtraStore = { Icinga CA }`, `AllowUnknownCertificateAuthority`, `RevocationMode = NoCheck` (Icinga PKI has no CRL/OCSP). Because `AllowUnknownCertificateAuthority` accepts *any* self-signed root (and partial chains), the root element of the built chain is pinned to the CA thumbprint and the chain must contain at least two elements (the peer may not present the CA itself or a self-signed certificate). Validity periods are enforced by `Chain.Build`.
 * **Identity check.** The certificate CN (`GetNameInfo(SimpleName)`) must equal (ordinal, case-insensitive) one of the allowed names. Inbound: all keys of `Public.IcingaProtocol.Config.Endpoints` (hashtable in memory, PSCustomObject after `Connection.json`); outbound: exactly the dialed endpoint name. An empty list rejects everyone.
-* **Trust anchor.** `Get-IcingaProtocolCACertificate` loads `Certificates\ca.crt`. `Import-IcingaCertAuthority` now parses the payload first (invalid input throws before anything is written) and writes `ca.crt` as BOM-less ASCII PEM on every OS; the existing `Cert:\LocalMachine\Root` import on Windows is kept for compatibility (follow-up: remove it).
-* **Fail closed.** No `ca.crt` -> `50026` and the socket is closed; no endpoints -> `50029`; `-RequirePeerCertificate` without CA -> `1161`; without allowed names -> `1159`.
+* **Trust anchor.** `Import-IcingaCertAuthority` is unchanged: on Windows it imports the CA into `Cert:\LocalMachine\Root`, on Linux and macOS it writes `Certificates\ca.crt`. `Get-IcingaProtocolCACertificate` reads it from there:
+  1. Windows: certificates with the subject `CN=Icinga CA` (the fixed name Icinga 2 gives its CA) in `Cert:\LocalMachine\Root`. If several match (CA renewal), a currently valid one wins, then the latest `NotBefore`. The function returns a copy without private key and disposes all store objects.
+  2. Fallback on Windows (no Icinga CA in the store, or the store cannot be opened) and the only source on Linux and macOS: `Certificates\ca.crt`, PEM or DER. The UTF-8 byte order mark written by `Import-IcingaCertAuthority` on Linux is stripped before parsing.
+  The store only locates the CA. Chain validation still pins exactly this certificate (see above) and never accepts other roots of the Windows trust store.
+* **Fail closed.** No CA -> `50026` and the socket is closed; no endpoints -> `50029`; `-RequirePeerCertificate` without CA -> `1161`; without allowed names -> `1159`.
 * **Classes & threads.** Only .NET BCL types are used (`X509Chain`, `X509Certificate2`), no PowerShell class literals. The CA certificate is loaded per connection inside the socket reader thread and disposed right after the handshake.
 
-### 2.2 ProgramData ACL (V2)
-
-* **`Protect-ModuleDirectory` (`src/Security/Private`).** Creates the root if missing, applies a new `DirectorySecurity` with `SetAccessRuleProtection($true, $false)` (no inherited ACEs from `C:\ProgramData`), owner `BUILTIN\Administrators`, and `FullControl` (`ContainerInherit, ObjectInherit`) for `S-1-5-18`, `S-1-5-32-544` and the executing account SID.
-* **Existing children.** Iterative stack walk via `DirectoryInfo.GetFileSystemInfos()` that never descends into reparse points. Reparse points are deleted (`Directory.Delete(path, $false)` / `File.Delete` remove only the link, never the target) because they could redirect `Binaries` outside the protected tree. All other items get owner `BUILTIN\Administrators`, all explicit ACEs removed and inheritance enabled -- so a file planted earlier by a user loses both its `CREATOR OWNER` rights and its owner's implicit `WRITE_DAC`.
-* **Call sites.** `New-ModuleConfigEnvironment` (installer) before creating `Binaries` / `Config`, and `New-IcingaAgentEnvironment` on every agent start. Failures (non-elevated) are reported as `61` and never throw.
-* **Default path.** Resolved from `$env:ProgramData` at call time (like `Get-ModuleConfigDirectory`), not from the load-time `Public.Config.Root`.
-* **Non-Windows.** Skipped (`62`); the Linux/macOS fallback lives in `$HOME`.
-
-### 2.3 Pending handshake limits (pre-authentication DoS)
+### 2.2 Pending handshake limits (pre-authentication DoS)
 
 A follow-up review of the listener found that unauthenticated peers still controlled two resources before the TLS handshake:
 
@@ -59,14 +55,10 @@ Design:
 * **Threading.** Only BCL types (`ConcurrentDictionary`, synchronized `Hashtable`, `TcpClient`) cross threads; both shared objects live in `Public` (shared by reference through `Set-ThreadData`). No timers or callbacks: deadlines are enforced lazily on the next accepted connection, which is exactly when a slot is needed.
 * **Accept rate.** The first flood re-scan showed a regression with the limits alone: the listener paused 100 ms per loop (`Test-ThreadRunning` without `-NoSleep`) and `New-Thread` paused another 500 ms after every thread start, capping the listener at ~1.6 accepted connections per second. Once stalled handshakes are closed, re-connecting attackers keep the kernel backlog full and the parent's connection waits longer than its own handshake timeout. `AcceptTcpClient()` blocks anyway, so the listener now uses `Test-ThreadRunning -NoSleep` and starts reader threads with the new opt-in `New-Thread -NoStartDelay` (every other caller keeps the 500 ms pause, which has been in place since the initial commit). Per-connection cost is now dominated by the reader thread itself, while concurrency stays bounded by the pending handshake limits.
 
-### 2.4 Return codes (`Set-InternalExitCodes`)
+### 2.3 Return codes (`Set-InternalExitCodes`)
 
 | Code | Key | Area | Severity |
 |------|-----|------|----------|
-| 60 | `ModuleDirectoryProtected` | Security | Info |
-| 61 | `ModuleDirectoryProtectFailed` | Security | Error |
-| 62 | `ModuleDirectoryProtectSkipped` | Security | Debug |
-| 63 | `ModuleDirectoryReparsePointRemoved` | Security | Warning |
 | 1157 | `TlsPeerCertificateMissing` | TcpStack | Warning |
 | 1158 | `TlsPeerCertificateUntrusted` | TcpStack | Warning |
 | 1159 | `TlsPeerCertificateNameMismatch` | TcpStack | Warning |
@@ -81,6 +73,13 @@ Design:
 | 50032 | `IcingaProtocolHandshakeTimedOut` | IcingaProtocol | Warning |
 | 50033 | `IcingaProtocolHandshakeEvicted` | IcingaProtocol | Warning |
 
+### 2.4 Design revisions
+
+An earlier iteration of this branch made two further changes which were reverted before merge:
+
+* **`ca.crt` on every OS.** `Import-IcingaCertAuthority` wrote `ca.crt` on Windows too, and `Get-IcingaProtocolCACertificate` read only that file. Existing Windows installations keep the CA only in `Cert:\LocalMachine\Root`, so they would have rejected every Icinga Protocol connection after the update. The store is now the primary source, with `ca.crt` as fallback.
+* **Runtime ACL hardening (`Protect-ModuleDirectory`).** The `ProgramData\IcingaForWindows` DACL was reset at every module start (`New-ModuleConfigEnvironment`) and agent start (`New-IcingaAgentEnvironment`). This fails for non-administrative accounts, and an interactive administrator session would have reset the permissions to its own account. Directory permissions are set by the installer during installation instead, so the function, its call sites and return codes `60`-`63` were removed.
+
 ## 3. Proposed Changes
 
 ### TCP stack
@@ -89,10 +88,9 @@ Design:
 * `[MODIFY]` `src/Core/TCPStack/Private/Update-TCPConnection.ps1` -- parameter pass-through
 
 ### Icinga Protocol
-* `[NEW]` `src/IcingaProtocol/Private/Get-IcingaProtocolCACertificate.ps1`
+* `[NEW]` `src/IcingaProtocol/Private/Get-IcingaProtocolCACertificate.ps1` -- Icinga CA from `Cert:\LocalMachine\Root`, `ca.crt` fallback
 * `[MODIFY]` `src/IcingaProtocol/Private/Start-IcingaProtocolSocketReader.ps1` -- CA + peer names, mutual TLS for both directions
-* `[MODIFY]` `src/IcingaProtocol/Public/Import-IcingaCertAuthority.ps1` -- parse first, `ca.crt` on all OSes
-* `[MODIFY]` `src/IcingaProtocol/Private/New-IcingaAgentEnvironment.ps1` -- `Protect-ModuleDirectory` on start, synchronized `Connections`, fresh `PendingHandshakes`
+* `[MODIFY]` `src/IcingaProtocol/Private/New-IcingaAgentEnvironment.ps1` -- synchronized `Connections`, fresh `PendingHandshakes`
 * `[NEW]` `src/IcingaProtocol/Private/Add-IcingaProtocolPendingHandshake.ps1` -- timeout sweep, per-address / global limit with oldest eviction
 * `[NEW]` `src/IcingaProtocol/Private/Remove-IcingaProtocolPendingHandshake.ps1` -- release (reader) or evict and close (listener)
 * `[MODIFY]` `src/IcingaProtocol/Private/Start-IcingaProtocolListener.ps1` -- pending handshake instead of pre-authentication registration, no fixed pauses in the accept loop
@@ -102,9 +100,7 @@ Design:
 * `[MODIFY]` `src/IcingaProtocol/Private/Add-IcingaProtocolClient.ps1` -- race-free upsert
 * `[MODIFY]` `IcingaForWindows.psm1` -- `PendingHandshakes` and the three limit keys in `Public.IcingaProtocol`
 
-### Security / Config
-* `[NEW]` `src/Security/Private/Protect-ModuleDirectory.ps1`
-* `[MODIFY]` `src/Config/Private/New-ModuleConfigEnvironment.ps1`
+### Error handling
 * `[MODIFY]` `src/Core/ErrorHandling/Private/Set-InternalExitCodes.ps1`
 
 ### Tests & docs
@@ -126,8 +122,8 @@ sequenceDiagram
     P->>L: TCP connect :5665
     L->>L: Add-IcingaProtocolPendingHandshake (close timed out / evict oldest per address and in total)
     L->>R: New-Thread (TcpClient, HandshakeId)
-    R->>R: Get-IcingaProtocolCACertificate (ca.crt) + endpoint names
-    alt no ca.crt or no endpoints
+    R->>R: Get-IcingaProtocolCACertificate (Cert:\LocalMachine\Root, fallback ca.crt) + endpoint names
+    alt no CA or no endpoints
         R-->>P: close (50026 / 50029)
     end
     R->>S: Update-TCPConnection -RequirePeerCertificate
@@ -153,6 +149,5 @@ sequenceDiagram
 4. `.\build\Invoke-ScriptAnalysis.ps1 -FailOn 'Warning'`
 5. `.\build\Invoke-ModuleTests.ps1` on PowerShell 7 and Windows PowerShell 5.1
 6. Local re-scan of V1 against the real accept path (`Start-IcingaProtocolSocketReader`) with anonymous, foreign-CA, wrong-CN and valid-endpoint clients, plus an `openssl s_client` probe without client certificate
-7. Elevated run of the `Protect-ModuleDirectory` Pester test (skipped when not elevated)
-8. Pre-authentication flood re-scan of the real listener (separate agent process, slowloris peers from many loopback source addresses) before and after the pending handshake limits: parent lock-out, thread pool, memory, `Connections` growth
-9. Live re-validation against the original test host after deployment
+7. Pre-authentication flood re-scan of the real listener (separate agent process, slowloris peers from many loopback source addresses) before and after the pending handshake limits: parent lock-out, thread pool, memory, `Connections` growth
+8. Live re-validation against the original test host after deployment, with the CA imported only into `Cert:\LocalMachine\Root` as on existing installations
