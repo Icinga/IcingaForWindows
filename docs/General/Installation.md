@@ -11,7 +11,7 @@ This guide walks through installing and configuring **Icinga for Windows** (`v27
 * **Development & CI Fallback:** Linux and macOS (when `$env:ProgramData` is unset, `IcingaForWindows.psm1` sets `$env:ProgramData` to `$HOME/ProgramData`, resolving the module data root to `$HOME/ProgramData/IcingaForWindows`).
 
 ### Administrative Privileges & User Account Context on Windows
-1. **Run Initial Setup as Administrator:** Open an **elevated PowerShell session** (*Run as Administrator*) for host provisioning so `Register-LoggingWindowsEventLog` can create the `IcingaForWindows::<Area>` Windows Event Log sources and `100 MiB` log limit, and `Import-IcingaCertAuthority` can import the Icinga 2 CA certificate into `Cert:\LocalMachine\Root`.
+1. **Run Initial Setup as Administrator:** Open an **elevated PowerShell session** (*Run as Administrator*) for host provisioning so `Register-LoggingWindowsEventLog` can create the `IcingaForWindows::<Area>` Windows Event Log sources and `100 MiB` log limit, `Protect-ModuleDirectory` can restrict the `C:\ProgramData\IcingaForWindows` tree to `SYSTEM` and `BUILTIN\Administrators`, and `Import-IcingaCertAuthority` can import the Icinga 2 CA certificate into `Cert:\LocalMachine\Root`.
 2. **Consistent User Context (`Cert:\CurrentUser\My`):** On Windows, `New-IcingaProtocolCertificate` stores the node TLS certificate and private key inside `Cert:\CurrentUser\My` (`StoreLocation::CurrentUser`) rather than writing a `.pfx` file to disk. Always run `Install-IcingaForWindows` and `Use-IcingaForWindows` under the **same Windows user account** so the runtime locates the private key in `Cert:\CurrentUser\My`.
 
 ### One-Time Module Import per Session
@@ -30,7 +30,9 @@ Once imported, all exported public cmdlets (`Install-IcingaForWindows`, `Import-
 | `C:\ProgramData\IcingaForWindows\Binaries` | `Get-ModuleBinaryDirectory` | Approved directory for external `.exe`, `.cmd`, `.bat`, and `.ps1` check plugins (`IWKB001003`) |
 | `C:\ProgramData\IcingaForWindows\Config` | `Get-ModuleConfigDirectory` | Persistent JSON configuration (`IcingaProtocol\Connection.json`, `RestApi\`, `AccessControl\`, `WebSocket\`) |
 | `C:\ProgramData\IcingaForWindows\Cache` | `Get-ModuleCacheDirectory` | Runtime caches such as `PerformanceCounter.json` |
-| `C:\ProgramData\IcingaForWindows\Certificates` | `Get-ModuleCertificateDirectory` | Local `ca.crt` and passwordless `<CommonName>.pfx` storage on Linux and macOS |
+| `C:\ProgramData\IcingaForWindows\Certificates` | `Get-ModuleCertificateDirectory` | Pinned Icinga CA trust anchor `ca.crt` (all operating systems) and passwordless `<CommonName>.pfx` storage on Linux and macOS |
+
+> **Access Control:** `Install-IcingaForWindows` (`New-ModuleConfigEnvironment`) and every agent start (`New-IcingaAgentEnvironment`) call `Protect-ModuleDirectory`, which disables ACL inheritance from `C:\ProgramData` on `C:\ProgramData\IcingaForWindows`, grants `FullControl` only to `SYSTEM`, `BUILTIN\Administrators` and the executing account, resets owner and explicit ACEs of every child item, and removes symbolic links or junctions inside the tree. Non-administrative users therefore cannot place executables into `Binaries` or replace `ca.crt`. Run both from an elevated session; failures are logged as `61` (`ModuleDirectoryProtectFailed`).
 
 ---
 
@@ -93,7 +95,7 @@ Install-IcingaForWindows -Hostname 'win-srv01.example.com';
 
 ## 4. Step 2 -- Import the Icinga 2 CA Certificate (`Import-IcingaCertAuthority`)
 
-To verify parent/master server certificates during TLS handshakes, import your Icinga 2 CA certificate (`ca.crt` from `/var/lib/icinga2/certs/ca.crt` on the Icinga 2 CA master) from an **elevated Administrator** session:
+Every Icinga Protocol connection is mutually authenticated against the Icinga 2 CA: incoming connections are only accepted from peers presenting a CA-signed certificate whose Common Name is a configured endpoint, and outgoing connections only succeed if the parent presents a CA-signed certificate matching the endpoint name. **Without an imported CA, all Icinga Protocol connections are rejected** (`50026` `IcingaCACertificateNotFound`). Import your Icinga 2 CA certificate (`ca.crt` from `/var/lib/icinga2/certs/ca.crt` on the Icinga 2 CA master) from an **elevated Administrator** session:
 
 ```powershell
 # Option A: Import from a local file path
@@ -106,8 +108,9 @@ Import-IcingaCertAuthority -Path 'C:\Temp\ca.crt';
 # Import-IcingaCertAuthority -Certificate '-----BEGIN CERTIFICATE-----...';
 ```
 
-* **On Windows:** Imports the CA certificate into `Cert:\LocalMachine\Root` (`StoreName::Root`, `StoreLocation::LocalMachine`), automatically skipping import if a certificate with the same thumbprint is already present.
-* **On Linux/macOS:** Writes the PEM certificate to `$env:ProgramData\IcingaForWindows\Certificates\ca.crt`.
+* **All Operating Systems:** Parses the payload as X.509 certificate (an invalid payload never replaces an existing trust anchor) and writes it as `$env:ProgramData\IcingaForWindows\Certificates\ca.crt`. This file is the pinned trust anchor loaded by `Get-IcingaProtocolCACertificate` for every TLS handshake.
+* **On Windows:** Additionally imports the CA certificate into `Cert:\LocalMachine\Root` (`StoreName::Root`, `StoreLocation::LocalMachine`), automatically skipping import if a certificate with the same thumbprint is already present.
+* **Transport:** Prefer a local file copied over a trusted channel. If you download the CA, only use HTTPS from a trusted host -- whoever controls `ca.crt` controls which peers may execute checks.
 * **Return Values:** Returns nothing (`$null`) on success, `50013` (`IcingaCAImportPathNotfound`) if a local `-Path` does not exist, or `50014` (`IcingaCAContentIsEmpty`) if the certificate payload is empty or whitespace.
 
 ---
@@ -205,8 +208,8 @@ New-IcingaProtocolEnvironment `
 ### Key Configuration Details
 * **Certificate Store Location (`-CertStore 'My' -CertStoreLocation 'CurrentUser'`):** `New-IcingaTlsCertConfig` defaults `-CertStoreLocation` to `'LocalMachine'`. Because `Install-IcingaForWindows` (`New-IcingaProtocolCertificate`) stores the node certificate in `Cert:\CurrentUser\My`, explicitly specify `-CertStore 'My' -CertStoreLocation 'CurrentUser'` on Windows.
 * **Seamless Bootstrap & Signed Certificate Matching (`-CertIssuer`):** Before CA signing, the self-signed certificate has `Issuer = CN=<NodeName>`; after signing, the certificate has `Issuer = CN=Icinga CA` (adjust `'Icinga CA'` if your Icinga 2 CA uses a custom Common Name). Listing both `@( 'Icinga CA', '$fqdn' )` (or `'$hostname'`) allows `Get-TlsCertificate` to load the certificate before and after signing without modifying `Connection.json`.
-* **Endpoint Name Verification:** For outbound connections (`Start-IcingaProtocolConnector`), `-Name` on `New-IcingaProtocolEndpoint` is passed to `SslStream.AuthenticateAsClient` and must match the Common Name (`CN`) or Subject Alternative Name (`SAN`) of the remote Icinga 2 parent/master certificate, while `-Address` can be an IP address or DNS name.
-* **Connection Modes (Outbound & Inbound):** When `Start-IcingaAgent` (`New-IcingaAgentEnvironment`) starts, `Start-IcingaProtocolConnector` actively connects to all configured `Endpoints` every 5 seconds while `Start-IcingaProtocolListener` simultaneously listens on `0.0.0.0:5665` by default (customizable via optional `ListenAddress` and `ListenPort` fields in `Connection.json`) for parent-initiated connections (ensure Windows Firewall permits inbound TCP `5665` when parents initiate connections).
+* **Endpoint Name Verification (Mutual TLS):** `-Name` on `New-IcingaProtocolEndpoint` must exactly match the Common Name (`CN`, case-insensitive) of the Icinga 2 parent/master certificate, while `-Address` can be an IP address or DNS name. For outbound connections (`Start-IcingaProtocolConnector`) the parent certificate must carry the dialed endpoint name; for inbound connections (`Start-IcingaProtocolListener`) the listener requires a client certificate and only accepts CNs of configured endpoints. Both directions require the certificate to chain up to the imported `ca.crt` (`Test-TlsPeerCertificate`); rejected peers are logged as `1157` (no certificate), `1158` (untrusted chain or expired), or `1159` (CN not allowed) and never reach the JSON-RPC layer.
+* **Connection Modes (Outbound & Inbound):** When `Start-IcingaAgent` (`New-IcingaAgentEnvironment`) starts, `Start-IcingaProtocolConnector` actively connects to all configured `Endpoints` every 5 seconds while `Start-IcingaProtocolListener` simultaneously listens on `0.0.0.0:5665` by default (customizable via optional `ListenAddress` and `ListenPort` fields in `Connection.json`) for parent-initiated connections (ensure Windows Firewall permits inbound TCP `5665` when parents initiate connections, and restrict the rule to the parent endpoint addresses as defense in depth).
 
 ### Protocol Configuration Return Codes
 

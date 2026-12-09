@@ -17,6 +17,7 @@
 - [Add-IcingaRPCMessageToWriterQueue](#add-icingarpcmessagetowriterqueue)
 - [ConvertFrom-IcingaProtocolMacros](#convertfrom-icingaprotocolmacros)
 - [Expand-IcingaProtocolMacroValue](#expand-icingaprotocolmacrovalue)
+- [Get-IcingaProtocolCACertificate](#get-icingaprotocolcacertificate)
 - [Invoke-IcingaProtocolBinaryProcess](#invoke-icingaprotocolbinaryprocess)
 - [Invoke-IcingaProtocolCheckCommand](#invoke-icingaprotocolcheckcommand)
 - [Invoke-IcingaProtocolExternalScript](#invoke-icingaprotocolexternalscript)
@@ -46,16 +47,19 @@
 
 *Public function*
 
-**Synopsis:** Import the Icinga 2 CA certificate into the Windows LocalMachine Root store or local directory
+**Synopsis:** Import the Icinga 2 CA certificate as trust anchor for Icinga Protocol peer authentication
 
 #### Description
 
 Import-IcingaCertAuthority accepts an Icinga 2 CA certificate either as a
 direct PEM string (-Certificate) or via a local file or HTTP/HTTPS URL (-Path).
-On Windows, it imports the certificate into Cert:\LocalMachine\Root
-(StoreName::Root, StoreLocation::LocalMachine), skipping import if a
-certificate with the same thumbprint already exists. On Linux and macOS, it
-writes the PEM certificate to ca.crt inside Get-ModuleCertificateDirectory.
+The payload is parsed as X.509 certificate first, then written as ca.crt into
+Get-ModuleCertificateDirectory on every operating system. This file is the
+pinned trust anchor (Get-IcingaProtocolCACertificate) every Icinga Protocol
+peer certificate is validated against. On Windows, the certificate is
+additionally imported into Cert:\LocalMachine\Root (StoreName::Root,
+StoreLocation::LocalMachine), skipping import if a certificate with the same
+thumbprint already exists.
 
 #### Parameters
 
@@ -84,8 +88,8 @@ empty or whitespace).
 ```powershell
 PS> Import-IcingaCertAuthority -Path 'C:\Temp\ca.crt'
 
-Imports the Icinga 2 CA certificate from a local file into Cert:\LocalMachine\Root
-on Windows (or saves ca.crt locally on Linux/macOS).
+Imports the Icinga 2 CA certificate from a local file as ca.crt trust anchor
+(and additionally into Cert:\LocalMachine\Root on Windows).
 ```
 
 ```powershell
@@ -619,6 +623,48 @@ Pure macro evaluator with no side effects or global state dependencies.
 
 ---
 
+### Get-IcingaProtocolCACertificate
+
+*Private function*
+
+**Synopsis:** Load the pinned Icinga CA certificate used to authenticate Icinga peers
+
+#### Description
+
+Get-IcingaProtocolCACertificate loads the Icinga CA certificate from
+ca.crt inside Get-ModuleCertificateDirectory. Import-IcingaCertAuthority writes
+this file on every operating system. The returned certificate is the trust
+anchor for mutual TLS authentication of the Icinga Protocol: every peer
+connecting to the listener and every parent endpoint the connector dials must
+present a certificate signed by exactly this CA.
+
+When the file is missing or cannot be parsed the function returns $null, and
+callers must reject the connection (fail closed).
+
+#### Outputs
+
+System.Security.Cryptography.X509Certificates.X509Certificate2 -- The loaded
+CA certificate, or $null when ca.crt is missing (IcingaCACertificateNotFound
+50026) or invalid (IcingaCACertificateLoadFailed 50027). The caller owns the
+returned object and must dispose it.
+
+#### Examples
+
+```powershell
+PS> $IcingaCA = Get-IcingaProtocolCACertificate
+
+Loads C:\ProgramData\IcingaForWindows\Certificates\ca.crt.
+```
+
+#### Notes
+
+The Certificates directory is protected by Protect-ModuleDirectory, so only
+LocalSystem and administrators can replace the trust anchor.
+
+*Source: [src/IcingaProtocol/Private/Get-IcingaProtocolCACertificate.ps1](../src/IcingaProtocol/Private/Get-IcingaProtocolCACertificate.ps1)*
+
+---
+
 ### Invoke-IcingaProtocolBinaryProcess
 
 *Private function*
@@ -853,6 +899,10 @@ structures and starts all protocol worker, listener and connector threads.
 
 #### Notes
 
+Re-applies Protect-ModuleDirectory on every start, so the ProgramData tree stays
+restricted to SYSTEM and administrators (requires an elevated service account).
+Requires the Icinga CA as ca.crt (Import-IcingaCertAuthority); without it every
+Icinga Protocol connection is rejected.
 Requires read access to the PFX certificate file under the module certificate directory.
 The PFX is loaded without an explicit password; ensure it is not password-protected.
 Global state modified: $Global:IcingaForWindows.Public.IcingaProtocol.Config,
@@ -1482,6 +1532,11 @@ Starts the socket reader for an outbound client connection and sends the initial
 
 #### Notes
 
+Every connection is mutually authenticated before any data is read: the remote
+certificate must chain up to the Icinga CA (Get-IcingaProtocolCACertificate) and
+its common name must be a configured endpoint name (incoming connections) or the
+dialed endpoint name (outgoing connections). Without ca.crt or configured
+endpoints, every connection is closed (fail closed).
 Updates global state under $Global:IcingaForWindows.Private.TCP (client, stream, LastWorkerId).
 Uses a 4096-byte read buffer per iteration. Partial frames are accumulated and passed back
 to Read-IcingaRPCMessage on subsequent reads. Heartbeat and writer threads are started via

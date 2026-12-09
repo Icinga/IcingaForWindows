@@ -1,14 +1,17 @@
 <#
 .SYNOPSIS
-Import the Icinga 2 CA certificate into the Windows LocalMachine Root store or local directory
+Import the Icinga 2 CA certificate as trust anchor for Icinga Protocol peer authentication
 
 .DESCRIPTION
 Import-IcingaCertAuthority accepts an Icinga 2 CA certificate either as a
 direct PEM string (-Certificate) or via a local file or HTTP/HTTPS URL (-Path).
-On Windows, it imports the certificate into Cert:\LocalMachine\Root
-(StoreName::Root, StoreLocation::LocalMachine), skipping import if a
-certificate with the same thumbprint already exists. On Linux and macOS, it
-writes the PEM certificate to ca.crt inside Get-ModuleCertificateDirectory.
+The payload is parsed as X.509 certificate first, then written as ca.crt into
+Get-ModuleCertificateDirectory on every operating system. This file is the
+pinned trust anchor (Get-IcingaProtocolCACertificate) every Icinga Protocol
+peer certificate is validated against. On Windows, the certificate is
+additionally imported into Cert:\LocalMachine\Root (StoreName::Root,
+StoreLocation::LocalMachine), skipping import if a certificate with the same
+thumbprint already exists.
 
 .PARAMETER Certificate
 | Name        | Type          | Description                               | Default |
@@ -30,8 +33,8 @@ empty or whitespace).
 .EXAMPLE
 PS> Import-IcingaCertAuthority -Path 'C:\Temp\ca.crt'
 
-Imports the Icinga 2 CA certificate from a local file into Cert:\LocalMachine\Root
-on Windows (or saves ca.crt locally on Linux/macOS).
+Imports the Icinga 2 CA certificate from a local file as ca.crt trust anchor
+(and additionally into Cert:\LocalMachine\Root on Windows).
 
 .EXAMPLE
 PS> Import-IcingaCertAuthority -Path 'https://icinga-master01.example.com/ca.crt'
@@ -70,19 +73,29 @@ function Import-IcingaCertAuthority()
         return (Write-FunctionReturnValue -ReturnValue 'IcingaCAContentIsEmpty');
     }
 
-    if ($Global:IcingaForWindows.Protected.OSType -eq 'Windows') {
-        # On Windows, import directly into the LocalMachine Root store
-        $CertBytes = [System.Text.Encoding]::UTF8.GetBytes($Certificate);
-        $CertObj   = [System.Security.Cryptography.X509Certificates.X509Certificate2]::New($CertBytes);
+    # Parse the payload first, so an invalid certificate never replaces a working trust anchor
+    $CertBytes = [System.Text.Encoding]::ASCII.GetBytes($Certificate.Trim());
+    $CertObj   = [System.Security.Cryptography.X509Certificates.X509Certificate2]::New($CertBytes);
 
-        $Store     = [System.Security.Cryptography.X509Certificates.X509Store]::New(
+    # Persist ca.crt on every OS: it is the pinned trust anchor for Icinga Protocol peer authentication
+    # (Get-IcingaProtocolCACertificate). Written as plain ASCII PEM without byte order mark.
+    $CertPath  = Join-Path -Path (Get-ModuleCertificateDirectory) -ChildPath 'ca.crt';
+
+    [void](New-Item -ItemType File -Path $CertPath -Force);
+    [System.IO.File]::WriteAllText($CertPath, ([string]::Format('{0}{1}', $Certificate.Trim(), "`n")), [System.Text.Encoding]::ASCII);
+
+    Write-LoggingEntry -Level 'Info' -Message 'Saving Icinga CA to disk.' -Data @{ 'Path' = $CertPath; 'Thumbprint' = $CertObj.Thumbprint; };
+
+    if ($Global:IcingaForWindows.Protected.OSType -eq 'Windows') {
+        # On Windows, additionally import into the LocalMachine Root store
+        $Store  = [System.Security.Cryptography.X509Certificates.X509Store]::New(
             [System.Security.Cryptography.X509Certificates.StoreName]::Root,
             [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine
         );
         $Store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite);
 
         # Only add if it's not already in the store
-        $Exists    = $false;
+        $Exists = $false;
         foreach ($Existing in $Store.Certificates) {
             if ($Existing.Thumbprint -eq $CertObj.Thumbprint) {
                 $Exists = $true;
@@ -97,14 +110,7 @@ function Import-IcingaCertAuthority()
 
         $Store.Close();
         $Store.Dispose();
-        $CertObj.Dispose();
-    } else {
-        # On Linux/macOS, save it to the certificate directory
-        $CertPath = Join-Path -Path (Get-ModuleCertificateDirectory) -ChildPath 'ca.crt';
-
-        [void](New-Item -ItemType File -Path $CertPath -Force);
-        [System.IO.File]::WriteAllText($CertPath, $Certificate, [System.Text.Encoding]::UTF8);
-
-        Write-LoggingEntry -Level 'Info' -Message 'Saving Icinga CA to disk.'
     }
+
+    $CertObj.Dispose();
 }

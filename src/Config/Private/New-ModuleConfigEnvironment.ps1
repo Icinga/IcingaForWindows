@@ -11,6 +11,11 @@ emits ConfigPresent via Write-FunctionReturnValue and returns its mapped numeric
 return code; otherwise it creates the directory, emits ConfigMissing and returns
 its mapped numeric return code.
 
+Before creating the directories, Protect-ModuleDirectory restricts the
+Icinga for Windows ProgramData root to LocalSystem, BUILTIN\Administrators and
+the executing account, so non-administrative users cannot place executables
+into the Binaries directory (local privilege escalation).
+
 .OUTPUTS
 System.Int32 -- Mapped numeric return code from Write-FunctionReturnValue for
 ConfigPresent or ConfigMissing.
@@ -32,6 +37,10 @@ function New-ModuleConfigEnvironment()
 {
     [string]$ConfigDirectory = Get-ModuleConfigDirectory;
     [string]$BinaryDirectory = Get-ModuleBinaryDirectory;
+
+    # Protect the ProgramData root first, so Binaries, Config and every later child inherit the restricted
+    # DACL instead of the default C:\ProgramData ACL which allows every local user to create files
+    Protect-ModuleDirectory | Out-Null;
 
     if (-not (Test-Path -Path $BinaryDirectory)) {
         New-Item -Path $BinaryDirectory -ItemType Directory -Force | Out-Null;

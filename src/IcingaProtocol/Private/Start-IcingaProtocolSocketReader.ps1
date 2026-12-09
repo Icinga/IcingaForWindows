@@ -34,6 +34,11 @@ PS> New-Thread -Command 'Start-IcingaProtocolSocketReader' -Parameters @{ '-Clie
 Starts the socket reader for an outbound client connection and sends the initial Hello.
 
 .NOTES
+Every connection is mutually authenticated before any data is read: the remote
+certificate must chain up to the Icinga CA (Get-IcingaProtocolCACertificate) and
+its common name must be a configured endpoint name (incoming connections) or the
+dialed endpoint name (outgoing connections). Without ca.crt or configured
+endpoints, every connection is closed (fail closed).
 Updates global state under $Global:IcingaForWindows.Private.TCP (client, stream, LastWorkerId).
 Uses a 4096-byte read buffer per iteration. Partial frames are accumulated and passed back
 to Read-IcingaRPCMessage on subsequent reads. Heartbeat and writer threads are started via
@@ -61,8 +66,56 @@ function Start-IcingaProtocolSocketReader()
     # Make sure we set the Icinga Protocol certificate for this thread instance
     $Global:IcingaForWindows.Private.TCP.Certificate = Get-TlsCertificate -TlsCertConfig $Global:IcingaForWindows.Public.IcingaProtocol.Config.TlsCertConfig;
 
-    # Update the global TCP client and stream for reading
-    if ((Update-TCPConnection -Client $Client -Endpoint $Endpoint -IsClient:$IsClient) -ne $Global:IcingaForWindows.Public.ReturnCodes.TlsHandshakeSuccessful.Code) {
+    # Security boundary: every Icinga Protocol connection is mutually authenticated. The remote certificate
+    # must be signed by the pinned Icinga CA and its CN must be a configured endpoint. Incoming peers may be
+    # any configured endpoint, outgoing connections must reach exactly the endpoint we dialed.
+    $GlobalVariable                                  = Get-GlobalRuntimeVariable;
+    $IcingaCA                                        = Get-IcingaProtocolCACertificate;
+    [array]$PeerNames                                = @();
+
+    if ($IsClient) {
+        $PeerNames = @($Endpoint);
+    } else {
+        $EndpointConfig = $GlobalVariable.Public.IcingaProtocol.Config.Endpoints;
+
+        # Endpoints is a hashtable when created in-memory and a PSCustomObject when read from Connection.json
+        if ($EndpointConfig -is [System.Collections.IDictionary]) {
+            $PeerNames = @($EndpointConfig.Keys);
+        } elseif ($null -ne $EndpointConfig) {
+            $PeerNames = @($EndpointConfig.PSObject.Properties | ForEach-Object { $_.Name; });
+        }
+    }
+
+    # Fail closed: without a trust anchor or allowed peer names no peer can be authenticated
+    if ($null -eq $IcingaCA -or $PeerNames.Count -eq 0) {
+        if ($PeerNames.Count -eq 0) {
+            Write-FunctionReturnValue -ReturnValue 'IcingaProtocolPeerNamesEmpty' -Data @{ 'Endpoint' = $Endpoint; 'IsClient' = [bool]$IsClient; } | Out-Null;
+        }
+        if ($null -ne $IcingaCA) {
+            $IcingaCA.Dispose();
+        }
+        $Client.Close();
+        # Stop the current thread
+        Stop-Thread -ThreadId (Get-ThreadId);
+        return;
+    }
+
+    try {
+        # Update the global TCP client and stream for reading
+        [int]$HandshakeResult = Update-TCPConnection `
+            -Client $Client `
+            -Endpoint $Endpoint `
+            -IsClient:$IsClient `
+            -RequirePeerCertificate `
+            -PeerCACertificate $IcingaCA `
+            -AllowedPeerNames $PeerNames;
+    } finally {
+        # The CA is only required during the handshake
+        $IcingaCA.Dispose();
+        $IcingaCA = $null;
+    }
+
+    if ($HandshakeResult -ne $GlobalVariable.Public.ReturnCodes.TlsHandshakeSuccessful.Code) {
         # Stop the current thread
         Stop-Thread -ThreadId (Get-ThreadId);
         return;
