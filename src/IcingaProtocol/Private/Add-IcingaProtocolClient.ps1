@@ -38,6 +38,9 @@ Possible tokens: IcingaClientAddingFailed (validation failed) or IcingaClientAdd
 
 .NOTES
 This function modifies $Global:IcingaForWindows.Public.IcingaProtocol.Connections directly.
+It is called by Start-IcingaProtocolConnector for outgoing connections and by
+Start-IcingaProtocolSocketReader for incoming connections, but only after the peer
+completed the mutual TLS handshake. Connections must be a synchronized hashtable.
 The caller is responsible for the lifetime and disposal of the TcpClient objects.
 No additional connectivity checks are performed; the function only stores the provided instance.
 
@@ -56,15 +59,9 @@ function Add-IcingaProtocolClient()
         return (Write-FunctionReturnValue -ReturnValue 'IcingaClientAddingFailed' -Data @{ 'Address' = $Address; 'TcpClient' = $TcpClient });
     }
 
-    if ($Global:IcingaForWindows.Public.IcingaProtocol.Connections.ContainsKey($Address)) {
-        # Remove the stale entry
-        $Global:IcingaForWindows.Public.IcingaProtocol.Connections[$Address] = $null;
-        # Update the entry with the new client
-        $Global:IcingaForWindows.Public.IcingaProtocol.Connections[$Address] = $TcpClient;
-    } else {
-        # Add new entry
-        $Global:IcingaForWindows.Public.IcingaProtocol.Connections.Add($Address, $TcpClient);
-    }
+    # Insert or replace through the indexer: the connector thread and every socket reader thread write to this
+    # synchronized hashtable, so a ContainsKey() / Add() pair could race and throw on a duplicate key
+    (Get-GlobalRuntimeVariable).Public.IcingaProtocol.Connections[$Address] = $TcpClient;
 
     # Log the new client addition
     return (Write-FunctionReturnValue -ReturnValue 'IcingaClientAdded' -Data @{ 'Address' = $Address; 'TcpClient' = $TcpClient });

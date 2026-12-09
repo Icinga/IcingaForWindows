@@ -1506,6 +1506,32 @@ function Set-InternalExitCodes()
             'Area'        = 'IcingaProtocol';
             'Description' = 'Incoming Icinga Protocol connections are only accepted from peers whose certificate common name matches a configured endpoint. Configure at least one endpoint with New-IcingaProtocolEnvironment.';
         };
+        'IcingaProtocolHandshakeRegistered' = @{
+            'Code'     = 50030;
+            'Message'  = 'Registered an incoming Icinga Protocol connection as pending TLS handshake';
+            'Severity' = 'Debug';
+            'Area'     = 'IcingaProtocol';
+        };
+        'IcingaProtocolHandshakeReleased' = @{
+            'Code'     = 50031;
+            'Message'  = 'Released a pending Icinga Protocol TLS handshake after it finished';
+            'Severity' = 'Debug';
+            'Area'     = 'IcingaProtocol';
+        };
+        'IcingaProtocolHandshakeTimedOut' = @{
+            'Code'        = 50032;
+            'Message'     = 'Closed an incoming Icinga Protocol connection which did not complete the TLS handshake in time';
+            'Severity'    = 'Warning';
+            'Area'        = 'IcingaProtocol';
+            'Description' = 'Unauthenticated peers must finish the mutual TLS handshake within Config.HandshakeTimeout seconds (default 10). Frequent occurrences indicate slow or stalled clients, or an attempt to exhaust the listener with idle connections.';
+        };
+        'IcingaProtocolHandshakeEvicted' = @{
+            'Code'        = 50033;
+            'Message'     = 'Closed the oldest pending Icinga Protocol TLS handshake to accept a new connection';
+            'Severity'    = 'Warning';
+            'Area'        = 'IcingaProtocol';
+            'Description' = 'The number of concurrent unauthenticated connections is limited per source address (Config.MaxPendingHandshakesPerAddress, default 2) and in total (Config.MaxPendingHandshakes, default 16). Frequent occurrences indicate a connection flood against the Icinga Protocol listener; restrict TCP 5665 to the parent endpoint addresses in the firewall.';
+        };
         'InstallerHostnameMissing' = @{
             'Code'        = 7000;
             'Message'     = 'Cannot install Icinga for Windows because -Hostname was not provided';

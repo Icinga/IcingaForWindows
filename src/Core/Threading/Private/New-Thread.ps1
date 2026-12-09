@@ -42,6 +42,11 @@ The function supports keep-alive semantics and parent/child relationships.
 |-------------|------------------------|---------------------------------------------------------|---------|
 | WaitForJobs | System.SwitchParameter | When set the thread is expected to wait for queued jobs | $false  |
 
+.PARAMETER NoStartDelay
+| Name         | Type                   | Description                                                            | Default |
+|--------------|------------------------|------------------------------------------------------------------------|---------|
+| NoStartDelay | System.SwitchParameter | Skip the 500 ms pause after starting (latency-sensitive accept loops). | $false  |
+
 .OUTPUTS
 System.String. The newly created thread id.
 
@@ -50,6 +55,9 @@ PS> New-Thread -Command 'Start-Worker' -Parameters @{ 'Queue' = $q } -Start
 
 .NOTES
 This helper uses `Set-ThreadData` in the created runspace to initialize thread-local state.
+By default the caller pauses 500 ms after starting the thread. Start-IcingaProtocolListener
+passes -NoStartDelay for socket reader threads: the pause would cap the listener at about two
+accepted connections per second, which lets any connection flood starve legitimate peers.
 
 SPDX-FileCopyrightText: 2026 Icinga GmbH <https://icinga.com>
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -63,7 +71,8 @@ function New-Thread()
         [string]$OverrideName  = $null,
         [switch]$Start         = $false,
         [switch]$KeepAlive     = $false,
-        [switch]$WaitForJobs   = $false
+        [switch]$WaitForJobs   = $false,
+        [switch]$NoStartDelay  = $false
     );
 
     # Get the current call stack to name the thread appropriately
@@ -156,6 +165,9 @@ function New-Thread()
             return (Write-FunctionReturnValue -ReturnValue 'ThreadCreationFailed' -Data @{ 'Command' = $Command; 'Exception' = $_.Exception } -OverrideReturn $null);
         }
 
-        Start-Sleep -Milliseconds 500; # Allow some time for the thread to start properly
+        # Allow some time for the thread to start properly, unless the caller is latency-sensitive
+        if (-not $NoStartDelay) {
+            Start-Sleep -Milliseconds 500;
+        }
     }
 }

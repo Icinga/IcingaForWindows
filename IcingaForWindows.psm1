@@ -101,18 +101,22 @@ function New-ModuleBaseEnvironment()
                 };
                 'IcingaProtocol' = [PSCustomObject]@{
                     'Config'        = [PSCustomObject]@{
-                        'ListenAddress' = $null;
-                        'ListenPort'    = $null;
-                        'Endpoints'     = $null;
-                        'Zone'          = $null;
-                        'Hostname'      = $null;
-                        'TlsCertConfig' = $null;
-                        'WorkerCount'   = 5;
+                        'ListenAddress'                  = $null;
+                        'ListenPort'                     = $null;
+                        'Endpoints'                      = $null;
+                        'Zone'                           = $null;
+                        'Hostname'                       = $null;
+                        'TlsCertConfig'                  = $null;
+                        'WorkerCount'                    = 5;
+                        'MaxPendingHandshakes'           = 16;
+                        'MaxPendingHandshakesPerAddress' = 2;
+                        'HandshakeTimeout'               = 10;
                     };
-                    'Certificate' = $null;
-                    'Connections' = $null;
-                    'WorkerQueue' = $null;
-                    'WriterQueue' = (New-Object PSCustomObject);
+                    'Certificate'       = $null;
+                    'Connections'       = $null;
+                    'PendingHandshakes' = (New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string, object]');
+                    'WorkerQueue'       = $null;
+                    'WriterQueue'       = (New-Object PSCustomObject);
                 };
                 'Threading'     = [PSCustomObject]@{
                     'ThreadPool' = $null;

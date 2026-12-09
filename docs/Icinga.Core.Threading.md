@@ -378,6 +378,12 @@ The function supports keep-alive semantics and parent/child relationships.
 |-------------|------------------------|---------------------------------------------------------|---------|
 | WaitForJobs | System.SwitchParameter | When set the thread is expected to wait for queued jobs | $false  |
 
+**`$NoStartDelay`**
+
+| Name         | Type                   | Description                                                            | Default |
+|--------------|------------------------|------------------------------------------------------------------------|---------|
+| NoStartDelay | System.SwitchParameter | Skip the 500 ms pause after starting (latency-sensitive accept loops). | $false  |
+
 #### Outputs
 
 System.String. The newly created thread id.
@@ -391,6 +397,9 @@ PS> New-Thread -Command 'Start-Worker' -Parameters @{ 'Queue' = $q } -Start
 #### Notes
 
 This helper uses `Set-ThreadData` in the created runspace to initialize thread-local state.
+By default the caller pauses 500 ms after starting the thread. Start-IcingaProtocolListener
+passes -NoStartDelay for socket reader threads: the pause would cap the listener at about two
+accepted connections per second, which lets any connection flood starve legitimate peers.
 
 *Source: [src/Core/Threading/Private/New-Thread.ps1](../src/Core/Threading/Private/New-Thread.ps1)*
 

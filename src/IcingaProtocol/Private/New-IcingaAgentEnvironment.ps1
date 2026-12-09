@@ -36,7 +36,7 @@ Icinga Protocol connection is rejected.
 Requires read access to the PFX certificate file under the module certificate directory.
 The PFX is loaded without an explicit password; ensure it is not password-protected.
 Global state modified: $Global:IcingaForWindows.Public.IcingaProtocol.Config,
-Certificate, Connections and WorkerQueue. Config.WorkerCount must be a positive integer
+Certificate, Connections, PendingHandshakes and WorkerQueue. Config.WorkerCount must be a positive integer
 before this function is called.
 
 SPDX-FileCopyrightText: 2026 Icinga GmbH <https://icinga.com>
@@ -73,9 +73,11 @@ function New-IcingaAgentEnvironment()
 
     Write-LoggingEntry -Message 'Icinga Protocol Environment initialized' -Level 'Debug' -Data @{ 'IcingaProtocol' = $Global:IcingaForWindows.Public.IcingaProtocol; };
 
-    # Setup our worker queue list
-    $Global:IcingaForWindows.Public.IcingaProtocol.Connections = @{ };
-    $Global:IcingaForWindows.Public.IcingaProtocol.WorkerQueue = [System.Collections.ArrayList]@();
+    # Setup our worker queue list. Connections is written by the connector and every socket reader thread,
+    # PendingHandshakes by the listener (register / evict) and the socket readers (release)
+    $Global:IcingaForWindows.Public.IcingaProtocol.Connections       = [hashtable]::Synchronized(@{ });
+    $Global:IcingaForWindows.Public.IcingaProtocol.PendingHandshakes = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string, object]';
+    $Global:IcingaForWindows.Public.IcingaProtocol.WorkerQueue       = [System.Collections.ArrayList]@();
 
     # Now create a blocking worker queue which will receive a client object from the main thread
     # Each worker thread we start will then read from the queue with the assigned index and use the TCP client to read data

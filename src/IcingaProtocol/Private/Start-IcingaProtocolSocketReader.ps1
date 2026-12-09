@@ -3,7 +3,7 @@
 Starts a background loop that reads JSON-RPC framed messages from an established TCP/SSL connection and queues them for worker processing.
 
 .DESCRIPTION
-Start-IcingaProtocolSocketReader initializes and manages reading from a provided System.Net.Sockets.TcpClient. It validates and registers the TCP client in the module's global connection state, spawns a heartbeat sender thread, optionally sends an initial Hello when acting as a client, and then continuously reads from the associated SSL stream. Incoming data is assembled into framed JSON-RPC messages (using a length-prefixed framing scheme), complete messages are enqueued for worker processing, and partial messages are preserved between reads. The reader loop runs until the TCP connection becomes invalid or an unrecoverable read error occurs; on exit, the connection is closed and the reader thread is stopped.
+Start-IcingaProtocolSocketReader initializes and manages reading from a provided System.Net.Sockets.TcpClient. It performs the mutual TLS handshake, registers incoming peers in the module's global connection state only after they are authenticated (Add-IcingaProtocolClient), releases the pending handshake slot of the listener (Remove-IcingaProtocolPendingHandshake), spawns a heartbeat sender thread, optionally sends an initial Hello when acting as a client, and then continuously reads from the associated SSL stream. Incoming data is assembled into framed JSON-RPC messages (using a length-prefixed framing scheme), complete messages are enqueued for worker processing, and partial messages are preserved between reads. The reader loop runs until the TCP connection becomes invalid or an unrecoverable read error occurs; on exit, the connection is closed and the reader thread is stopped.
 
 .PARAMETER Client
 | Name   | Type                         | Description                                                                | Default |
@@ -20,13 +20,18 @@ Start-IcingaProtocolSocketReader initializes and manages reading from a provided
 |----------|----------------------------------------------|------------------------------------------------------------------|---------|
 | IsClient | System.Management.Automation.SwitchParameter | When set, the reader sends an initial Hello after TLS handshake. | $false  |
 
+.PARAMETER HandshakeId
+| Name        | Type          | Description                                                                          | Default |
+|-------------|---------------|--------------------------------------------------------------------------------------|---------|
+| HandshakeId | System.String | Pending handshake id from Add-IcingaProtocolPendingHandshake (incoming connections). | $null   |
+
 .OUTPUTS
 None -- Enqueues parsed JSON-RPC payloads for worker processing and updates global connection state.
 
 .EXAMPLE
-PS> New-Thread -Command 'Start-IcingaProtocolSocketReader' -Parameters @{ '-Client' = $client } -Start
+PS> New-Thread -Command 'Start-IcingaProtocolSocketReader' -Parameters @{ '-Client' = $client; '-HandshakeId' = $HandshakeId } -Start
 
-Starts the socket reader for an accepted TcpClient in server role.
+Starts the socket reader for an accepted TcpClient in server role (pending handshake tracked by the listener).
 
 .EXAMPLE
 PS> New-Thread -Command 'Start-IcingaProtocolSocketReader' -Parameters @{ '-Client' = $client; 'IsClient' = $true; 'Endpoint' = 'icinga-master' } -Start
@@ -39,6 +44,9 @@ certificate must chain up to the Icinga CA (Get-IcingaProtocolCACertificate) and
 its common name must be a configured endpoint name (incoming connections) or the
 dialed endpoint name (outgoing connections). Without ca.crt or configured
 endpoints, every connection is closed (fail closed).
+Incoming connections arrive with a HandshakeId from the listener: the slot is
+released right after the handshake (successful or not), and the listener closes
+the socket if the handshake exceeds Config.HandshakeTimeout.
 Updates global state under $Global:IcingaForWindows.Private.TCP (client, stream, LastWorkerId).
 Uses a 4096-byte read buffer per iteration. Partial frames are accumulated and passed back
 to Read-IcingaRPCMessage on subsequent reads. Heartbeat and writer threads are started via
@@ -52,11 +60,13 @@ function Start-IcingaProtocolSocketReader()
     param (
         [System.Net.Sockets.TcpClient]$Client = $null,
         [string]$Endpoint                     = $null,
-        [switch]$IsClient                     = $false
+        [switch]$IsClient                     = $false,
+        [string]$HandshakeId                  = $null
     );
 
     # Validate parameters
     if ($null -eq $Client) {
+        Remove-IcingaProtocolPendingHandshake -HandshakeId $HandshakeId | Out-Null;
         Write-LoggingEntry -Message 'Please provide a valid TcpClient to read from' -Level 'Error';
         # Stop the current thread
         Stop-Thread -ThreadId (Get-ThreadId);
@@ -95,9 +105,18 @@ function Start-IcingaProtocolSocketReader()
             $IcingaCA.Dispose();
         }
         $Client.Close();
+        Remove-IcingaProtocolPendingHandshake -HandshakeId $HandshakeId | Out-Null;
         # Stop the current thread
         Stop-Thread -ThreadId (Get-ThreadId);
         return;
+    }
+
+    # The remote address is no longer readable once a failed handshake closed the socket
+    [string]$RemoteAddress = '';
+    try {
+        $RemoteAddress = $Client.Client.RemoteEndPoint.Address.ToString();
+    } catch {
+        $RemoteAddress = '';
     }
 
     try {
@@ -113,6 +132,9 @@ function Start-IcingaProtocolSocketReader()
         # The CA is only required during the handshake
         $IcingaCA.Dispose();
         $IcingaCA = $null;
+        # Free the pending handshake slot of incoming connections (no-op for outgoing ones). If the listener
+        # already evicted it (timeout or limit), it also closed the socket and the handshake failed above.
+        Remove-IcingaProtocolPendingHandshake -HandshakeId $HandshakeId | Out-Null;
     }
 
     if ($HandshakeResult -ne $GlobalVariable.Public.ReturnCodes.TlsHandshakeSuccessful.Code) {
@@ -127,6 +149,12 @@ function Start-IcingaProtocolSocketReader()
         # Stop the current thread
         Stop-Thread -ThreadId (Get-ThreadId);
         return;
+    }
+
+    # Incoming peers are registered only now that they are authenticated, so unauthenticated connections can never
+    # occupy (or replace) the connection entry of a parent. Outgoing connections are registered by the connector.
+    if (-not $IsClient) {
+        Add-IcingaProtocolClient -Address $RemoteAddress -TcpClient $Client | Out-Null;
     }
 
     # Start the heartbeat sender in a separate thread

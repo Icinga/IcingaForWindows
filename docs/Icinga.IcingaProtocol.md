@@ -13,6 +13,7 @@
 ## Private helpers
 
 - [Add-IcingaProtocolClient](#add-icingaprotocolclient)
+- [Add-IcingaProtocolPendingHandshake](#add-icingaprotocolpendinghandshake)
 - [Add-IcingaRPCMessageToWorker](#add-icingarpcmessagetoworker)
 - [Add-IcingaRPCMessageToWriterQueue](#add-icingarpcmessagetowriterqueue)
 - [ConvertFrom-IcingaProtocolMacros](#convertfrom-icingaprotocolmacros)
@@ -25,6 +26,7 @@
 - [New-IcingaRPCMessage](#new-icingarpcmessage)
 - [Read-IcingaProtocolConnection](#read-icingaprotocolconnection)
 - [Read-IcingaRPCMessage](#read-icingarpcmessage)
+- [Remove-IcingaProtocolPendingHandshake](#remove-icingaprotocolpendinghandshake)
 - [Resolve-IcingaProtocolCommand](#resolve-icingaprotocolcommand)
 - [Send-IcingaProtocolCertificateRequest](#send-icingaprotocolcertificaterequest)
 - [Send-IcingaProtocolCheckResult](#send-icingaprotocolcheckresult)
@@ -396,10 +398,81 @@ Replaces an existing connection entry for the same address with a new TcpClient.
 #### Notes
 
 This function modifies $Global:IcingaForWindows.Public.IcingaProtocol.Connections directly.
+It is called by Start-IcingaProtocolConnector for outgoing connections and by
+Start-IcingaProtocolSocketReader for incoming connections, but only after the peer
+completed the mutual TLS handshake. Connections must be a synchronized hashtable.
 The caller is responsible for the lifetime and disposal of the TcpClient objects.
 No additional connectivity checks are performed; the function only stores the provided instance.
 
 *Source: [src/IcingaProtocol/Private/Add-IcingaProtocolClient.ps1](../src/IcingaProtocol/Private/Add-IcingaProtocolClient.ps1)*
+
+---
+
+### Add-IcingaProtocolPendingHandshake
+
+*Private function*
+
+**Synopsis:** Tracks an unauthenticated incoming Icinga Protocol connection until its TLS handshake finished
+
+#### Description
+
+Add-IcingaProtocolPendingHandshake is called by Start-IcingaProtocolListener for
+every accepted TCP connection before the socket reader thread is started. The
+peer is not authenticated at this point, so the number and the duration of such
+pending TLS handshakes are bounded to protect the shared thread pool:
+
+1. Pending handshakes older than Config.HandshakeTimeout seconds are closed.
+2. If the source address already has Config.MaxPendingHandshakesPerAddress
+   pending handshakes, its oldest one is closed.
+3. If Config.MaxPendingHandshakes pending handshakes exist in total, the oldest
+   one is closed.
+4. The new connection is registered and a handshake id is returned, which the
+   socket reader passes to Remove-IcingaProtocolPendingHandshake once the
+   handshake finished.
+
+The oldest handshake is evicted instead of rejecting the new connection, so an
+attacker cannot lock out legitimate parents by merely holding slots: a
+legitimate handshake completes within milliseconds, while the attacker would
+have to keep opening new connections faster than that. Closing the TcpClient
+aborts the blocking AuthenticateAsServer() call of the affected socket reader.
+
+#### Parameters
+
+**`$Address`**
+
+| Name    | Type          | Description                                       | Default |
+|---------|---------------|---------------------------------------------------|---------|
+| Address | System.String | Remote IP address of the accepted TCP connection. | $null   |
+
+**`$TcpClient`**
+
+| Name      | Type                         | Description                                        | Default |
+|-----------|------------------------------|----------------------------------------------------|---------|
+| TcpClient | System.Net.Sockets.TcpClient | Accepted, not yet authenticated TCP client object. | $null   |
+
+#### Outputs
+
+System.String -- The handshake id (GUID) of the registered pending handshake,
+or $null when Address or TcpClient is missing (50005 IcingaClientAddingFailed).
+
+#### Examples
+
+```powershell
+PS> $HandshakeId = Add-IcingaProtocolPendingHandshake -Address '192.0.2.10' -TcpClient $Client
+
+Registers the accepted connection as pending TLS handshake and returns its id.
+```
+
+#### Notes
+
+Only the listener thread registers new entries, socket reader threads only
+remove their own entry, so the limits can never be exceeded. The limits are
+read from $Global:IcingaForWindows.Public.IcingaProtocol.Config
+(MaxPendingHandshakes = 16, MaxPendingHandshakesPerAddress = 2,
+HandshakeTimeout = 10 seconds); missing or invalid values fall back to these
+defaults. Timed out handshakes are logged as 50032, evicted ones as 50033.
+
+*Source: [src/IcingaProtocol/Private/Add-IcingaProtocolPendingHandshake.ps1](../src/IcingaProtocol/Private/Add-IcingaProtocolPendingHandshake.ps1)*
 
 ---
 
@@ -906,7 +979,7 @@ Icinga Protocol connection is rejected.
 Requires read access to the PFX certificate file under the module certificate directory.
 The PFX is loaded without an explicit password; ensure it is not password-protected.
 Global state modified: $Global:IcingaForWindows.Public.IcingaProtocol.Config,
-Certificate, Connections and WorkerQueue. Config.WorkerCount must be a positive integer
+Certificate, Connections, PendingHandshakes and WorkerQueue. Config.WorkerCount must be a positive integer
 before this function is called.
 
 *Source: [src/IcingaProtocol/Private/New-IcingaAgentEnvironment.ps1](../src/IcingaProtocol/Private/New-IcingaAgentEnvironment.ps1)*
@@ -1037,6 +1110,72 @@ the end of the buffer are preserved for the next read cycle.
 Complete messages are dispatched via Add-IcingaRPCMessageToWorker.
 
 *Source: [src/IcingaProtocol/Private/Read-IcingaRPCMessage.ps1](../src/IcingaProtocol/Private/Read-IcingaRPCMessage.ps1)*
+
+---
+
+### Remove-IcingaProtocolPendingHandshake
+
+*Private function*
+
+**Synopsis:** Releases or evicts a pending (not yet authenticated) Icinga Protocol TLS handshake
+
+#### Description
+
+Remove-IcingaProtocolPendingHandshake removes an entry registered by
+Add-IcingaProtocolPendingHandshake from
+$Global:IcingaForWindows.Public.IcingaProtocol.PendingHandshakes.
+
+Without -Reason, the entry is released: Start-IcingaProtocolSocketReader calls
+this once the TLS handshake finished (successful or not), the socket itself is
+left untouched. With -Reason, the pending handshake is evicted by the listener
+(Timeout, AddressLimit or GlobalLimit): the TcpClient is closed as well, which
+aborts the blocking AuthenticateAsServer() call of the affected socket reader
+thread.
+
+Removal is atomic and idempotent: if the reader released the entry while the
+listener evicts it (or vice versa), only the first caller succeeds and the
+socket is never closed after a successful handshake released its entry.
+
+#### Parameters
+
+**`$HandshakeId`**
+
+| Name        | Type          | Description                                        | Default |
+|-------------|---------------|----------------------------------------------------|---------|
+| HandshakeId | System.String | Id returned by Add-IcingaProtocolPendingHandshake. | $null   |
+
+**`$Reason`**
+
+| Name   | Type          | Description                                                                          | Default |
+|--------|---------------|--------------------------------------------------------------------------------------|---------|
+| Reason | System.String | Empty to release the entry, Timeout, AddressLimit or GlobalLimit to evict and close. | ''      |
+
+#### Outputs
+
+System.Boolean -- $true if the entry was removed by this call, $false if it did
+not exist (already released or evicted, empty id, or an outgoing connection).
+
+#### Examples
+
+```powershell
+PS> Remove-IcingaProtocolPendingHandshake -HandshakeId $HandshakeId
+
+Releases the pending handshake after the socket reader finished the TLS handshake.
+```
+
+```powershell
+PS> Remove-IcingaProtocolPendingHandshake -HandshakeId $HandshakeId -Reason 'Timeout'
+
+Closes the TCP connection of a stalled handshake and removes it (logged as 50032).
+```
+
+#### Notes
+
+Called from the listener thread (evictions) and from socket reader threads
+(releases). Releases are logged as 50031 (Debug), timeouts as 50032 and limit
+evictions as 50033 (Warning).
+
+*Source: [src/IcingaProtocol/Private/Remove-IcingaProtocolPendingHandshake.ps1](../src/IcingaProtocol/Private/Remove-IcingaProtocolPendingHandshake.ps1)*
 
 ---
 
@@ -1452,9 +1591,14 @@ via Stop-Thread.
 Start-IcingaProtocolListener opens a TCP listener on the configured ListenAddress and
 ListenPort via Open-TCPSocket and enters a continuous loop to accept and validate
 incoming TCP clients. For each accepted connection it validates the client via
-Test-IcingaProtocolClientStatus, closes duplicate or invalid connections, registers
-the new client via Add-IcingaProtocolClient and spawns a dedicated socket reader
-thread with Start-IcingaProtocolSocketReader via New-Thread. Exceptions per iteration
+Test-IcingaProtocolClientStatus, closes duplicate or invalid connections, tracks the
+still unauthenticated peer via Add-IcingaProtocolPendingHandshake (bounded number and
+duration of pending TLS handshakes, oldest ones are evicted) and spawns a dedicated
+socket reader thread with Start-IcingaProtocolSocketReader via New-Thread. The peer
+is registered as Icinga client only after it completed the mutual TLS handshake
+inside the socket reader. The loop never pauses on its own (Test-ThreadRunning -NoSleep,
+New-Thread -NoStartDelay), so the accept rate is not artificially capped while
+unauthenticated peers flood the port. Exceptions per iteration
 are caught and logged to keep the listener loop alive. The function runs until the
 hosting process is stopped and must always be started in a background thread.
 
@@ -1475,7 +1619,9 @@ Starts the TCP listener in a dedicated background thread using the module thread
 Configuration is read from $Global:IcingaForWindows.Public.IcingaProtocol.Config.ListenAddress
 and ListenPort. The function is intentionally long-running and blocking; always run it in a
 background thread. Requires Open-TCPSocket, Close-TCPConnection, Test-IcingaProtocolClientStatus,
-Add-IcingaProtocolClient, New-Thread, Start-IcingaProtocolSocketReader and Write-LoggingEntry.
+Add-IcingaProtocolPendingHandshake, Remove-IcingaProtocolPendingHandshake, New-Thread,
+Start-IcingaProtocolSocketReader and Write-LoggingEntry. The handshake limits are read from
+Config.MaxPendingHandshakes, Config.MaxPendingHandshakesPerAddress and Config.HandshakeTimeout.
 Exceptions are caught per iteration to keep the listener loop alive.
 
 *Source: [src/IcingaProtocol/Private/Start-IcingaProtocolListener.ps1](../src/IcingaProtocol/Private/Start-IcingaProtocolListener.ps1)*
@@ -1490,7 +1636,7 @@ Exceptions are caught per iteration to keep the listener loop alive.
 
 #### Description
 
-Start-IcingaProtocolSocketReader initializes and manages reading from a provided System.Net.Sockets.TcpClient. It validates and registers the TCP client in the module's global connection state, spawns a heartbeat sender thread, optionally sends an initial Hello when acting as a client, and then continuously reads from the associated SSL stream. Incoming data is assembled into framed JSON-RPC messages (using a length-prefixed framing scheme), complete messages are enqueued for worker processing, and partial messages are preserved between reads. The reader loop runs until the TCP connection becomes invalid or an unrecoverable read error occurs; on exit, the connection is closed and the reader thread is stopped.
+Start-IcingaProtocolSocketReader initializes and manages reading from a provided System.Net.Sockets.TcpClient. It performs the mutual TLS handshake, registers incoming peers in the module's global connection state only after they are authenticated (Add-IcingaProtocolClient), releases the pending handshake slot of the listener (Remove-IcingaProtocolPendingHandshake), spawns a heartbeat sender thread, optionally sends an initial Hello when acting as a client, and then continuously reads from the associated SSL stream. Incoming data is assembled into framed JSON-RPC messages (using a length-prefixed framing scheme), complete messages are enqueued for worker processing, and partial messages are preserved between reads. The reader loop runs until the TCP connection becomes invalid or an unrecoverable read error occurs; on exit, the connection is closed and the reader thread is stopped.
 
 #### Parameters
 
@@ -1512,6 +1658,12 @@ Start-IcingaProtocolSocketReader initializes and manages reading from a provided
 |----------|----------------------------------------------|------------------------------------------------------------------|---------|
 | IsClient | System.Management.Automation.SwitchParameter | When set, the reader sends an initial Hello after TLS handshake. | $false  |
 
+**`$HandshakeId`**
+
+| Name        | Type          | Description                                                                          | Default |
+|-------------|---------------|--------------------------------------------------------------------------------------|---------|
+| HandshakeId | System.String | Pending handshake id from Add-IcingaProtocolPendingHandshake (incoming connections). | $null   |
+
 #### Outputs
 
 None -- Enqueues parsed JSON-RPC payloads for worker processing and updates global connection state.
@@ -1519,9 +1671,9 @@ None -- Enqueues parsed JSON-RPC payloads for worker processing and updates glob
 #### Examples
 
 ```powershell
-PS> New-Thread -Command 'Start-IcingaProtocolSocketReader' -Parameters @{ '-Client' = $client } -Start
+PS> New-Thread -Command 'Start-IcingaProtocolSocketReader' -Parameters @{ '-Client' = $client; '-HandshakeId' = $HandshakeId } -Start
 
-Starts the socket reader for an accepted TcpClient in server role.
+Starts the socket reader for an accepted TcpClient in server role (pending handshake tracked by the listener).
 ```
 
 ```powershell
@@ -1537,6 +1689,9 @@ certificate must chain up to the Icinga CA (Get-IcingaProtocolCACertificate) and
 its common name must be a configured endpoint name (incoming connections) or the
 dialed endpoint name (outgoing connections). Without ca.crt or configured
 endpoints, every connection is closed (fail closed).
+Incoming connections arrive with a HandshakeId from the listener: the slot is
+released right after the handshake (successful or not), and the listener closes
+the socket if the handshake exceeds Config.HandshakeTimeout.
 Updates global state under $Global:IcingaForWindows.Private.TCP (client, stream, LastWorkerId).
 Uses a 4096-byte read buffer per iteration. Partial frames are accumulated and passed back
 to Read-IcingaRPCMessage on subsequent reads. Heartbeat and writer threads are started via
@@ -1707,11 +1862,11 @@ drain completes.
 
 *Private function*
 
-**Synopsis:** Validates the status of an Icinga protocol TCP client for the specified address and optionally registers a new connection.
+**Synopsis:** Validates the status of an Icinga protocol TCP client for the specified address
 
 #### Description
 
-Test-IcingaProtocolClientStatus examines the global Icinga for Windows protocol connection table to determine whether a TCP client for the provided Address is present and connected. If Address is null or empty, the function returns an invalid-address result. If a connection entry exists, the function checks the client object and its Connected property and returns a corresponding status. If no entry exists, the function attempts to add a new entry to the global connection table using the $TcpClient variable from the current scope and returns a created status.
+Test-IcingaProtocolClientStatus examines the global Icinga for Windows protocol connection table to determine whether a TCP client for the provided Address is present and connected. If Address is null or empty, the function returns an invalid-address result. If a connection entry exists, the function checks the client object and its Connected property and returns a corresponding status. If no entry exists, the function returns a created status without modifying the connection table: entries are only registered by Add-IcingaProtocolClient once an outgoing connection exists or an incoming peer completed the mutual TLS handshake, so unauthenticated peers can never occupy an entry.
 
 #### Parameters
 
@@ -1742,9 +1897,9 @@ Returns IcingaAddressInvalid when no Address is provided.
 
 #### Notes
 
-- Side effects: when no existing connection entry is found the function adds a new entry to
-    $Global:IcingaForWindows.Public.IcingaProtocol.Connections using the $TcpClient variable from the caller's scope.
-- Precondition: $Global:IcingaForWindows.Public.IcingaProtocol.Connections must be an initialized hashtable or dictionary-like object that supports ContainsKey(), indexing, and Add().
+- Side effects: none; the connection table is only read. Called by the listener before the TLS
+    handshake, so it must never register unauthenticated peers.
+- Precondition: $Global:IcingaForWindows.Public.IcingaProtocol.Connections must be an initialized hashtable or dictionary-like object that supports ContainsKey() and indexing.
 - The function relies on client objects exposing a Connected property to determine connectivity.
 
 *Source: [src/IcingaProtocol/Private/Test-IcingaProtocolClientStatus.ps1](../src/IcingaProtocol/Private/Test-IcingaProtocolClientStatus.ps1)*
