@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-Validates the status of an Icinga protocol TCP client for the specified address and optionally registers a new connection.
+Validates the status of an Icinga protocol TCP client for the specified address
 
 .DESCRIPTION
-Test-IcingaProtocolClientStatus examines the global Icinga for Windows protocol connection table to determine whether a TCP client for the provided Address is present and connected. If Address is null or empty, the function returns an invalid-address result. If a connection entry exists, the function checks the client object and its Connected property and returns a corresponding status. If no entry exists, the function attempts to add a new entry to the global connection table using the $TcpClient variable from the current scope and returns a created status.
+Test-IcingaProtocolClientStatus examines the global Icinga for Windows protocol connection table to determine whether a TCP client for the provided Address is present and connected. If Address is null or empty, the function returns an invalid-address result. If a connection entry exists, the function checks the client object and its Connected property and returns a corresponding status. If no entry exists, the function returns a created status without modifying the connection table: entries are only registered by Add-IcingaProtocolClient once an outgoing connection exists or an incoming peer completed the mutual TLS handshake, so unauthenticated peers can never occupy an entry.
 
 .PARAMETER Address
 | Name    | Type          | Description                                                                   | Default |
@@ -25,9 +25,9 @@ PS> Test-IcingaProtocolClientStatus
 Returns IcingaAddressInvalid when no Address is provided.
 
 .NOTES
-- Side effects: when no existing connection entry is found the function adds a new entry to
-    $Global:IcingaForWindows.Public.IcingaProtocol.Connections using the $TcpClient variable from the caller's scope.
-- Precondition: $Global:IcingaForWindows.Public.IcingaProtocol.Connections must be an initialized hashtable or dictionary-like object that supports ContainsKey(), indexing, and Add().
+- Side effects: none; the connection table is only read. Called by the listener before the TLS
+    handshake, so it must never register unauthenticated peers.
+- Precondition: $Global:IcingaForWindows.Public.IcingaProtocol.Connections must be an initialized hashtable or dictionary-like object that supports ContainsKey() and indexing.
 - The function relies on client objects exposing a Connected property to determine connectivity.
 
 SPDX-FileCopyrightText: 2026 Icinga GmbH <https://icinga.com>
@@ -70,7 +70,7 @@ function Test-IcingaProtocolClientStatus()
         }
     }
 
-    # No existing entry, add new one
-    $Global:IcingaForWindows.Public.IcingaProtocol.Connections.Add($Address, $TcpClient);
+    # No existing entry: the caller may connect. Entries are only created by Add-IcingaProtocolClient once a
+    # connection exists (outgoing) or the peer is authenticated (incoming), never for unauthenticated peers
     return (Write-FunctionReturnValue -ReturnValue 'IcingaClientCreated' -Data @{ 'Address' = $Address; });
 }

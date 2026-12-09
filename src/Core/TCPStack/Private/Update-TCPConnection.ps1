@@ -5,7 +5,8 @@ Register a new TcpClient and open its SSL stream.
 .DESCRIPTION
 `Update-TCPConnection` sets the provided `TcpClient` into the runtime private
 TCP container and calls `Open-SSLStream` to wrap and authenticate the connection
-as client or server depending on the `IsClient` flag.
+as client or server depending on the `IsClient` flag. The peer authentication
+parameters are forwarded unchanged to `Open-SSLStream`.
 
 .PARAMETER Client
 | Name   | Type                         | Description                               | Default |
@@ -22,6 +23,21 @@ as client or server depending on the `IsClient` flag.
 |----------|------------------------|-------------------------------------------------|---------|
 | IsClient | System.SwitchParameter | When set perform client-side SSL authentication | $false  |
 
+.PARAMETER RequirePeerCertificate
+| Name                   | Type                   | Description                                                      | Default |
+|------------------------|------------------------|------------------------------------------------------------------|---------|
+| RequirePeerCertificate | System.SwitchParameter | Enforce mutual TLS and validate the remote certificate (CA + CN) | $false  |
+
+.PARAMETER PeerCACertificate
+| Name              | Type                                                           | Description                                        | Default |
+|-------------------|----------------------------------------------------------------|----------------------------------------------------|---------|
+| PeerCACertificate | System.Security.Cryptography.X509Certificates.X509Certificate2 | Pinned CA certificate the remote chain must end at | $null   |
+
+.PARAMETER AllowedPeerNames
+| Name             | Type         | Description                                            | Default |
+|------------------|--------------|--------------------------------------------------------|---------|
+| AllowedPeerNames | System.Array | Common names the remote certificate is allowed to have | @()     |
+
 .OUTPUTS
 None -- Result codes from `Open-SSLStream` are forwarded via `Write-FunctionReturnValue`.
 
@@ -37,9 +53,12 @@ SPDX-License-Identifier: GPL-3.0-or-later
 function Update-TCPConnection()
 {
     param (
-        [System.Net.Sockets.TcpClient]$Client = $null,
-        [string]$Endpoint                     = $null,
-        [switch]$IsClient                     = $false
+        [System.Net.Sockets.TcpClient]$Client                                              = $null,
+        [string]$Endpoint                                                                  = $null,
+        [switch]$IsClient                                                                  = $false,
+        [switch]$RequirePeerCertificate                                                    = $false,
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$PeerCACertificate = $null,
+        [array]$AllowedPeerNames                                                           = @()
     );
 
     if ($null -eq $Client) {
@@ -51,5 +70,12 @@ function Update-TCPConnection()
 
     # Open an SslStream for this connection and share the setting if we are a client and the name of the endpoint
     # We connected to. This is needed for Ssl authentication with the server certificate for the TCP Protocol.
-    return (Open-SSLStream -IsClient:$IsClient -Endpoint $Endpoint);
+    return (
+        Open-SSLStream `
+            -IsClient:$IsClient `
+            -Endpoint $Endpoint `
+            -RequirePeerCertificate:$RequirePeerCertificate `
+            -PeerCACertificate $PeerCACertificate `
+            -AllowedPeerNames $AllowedPeerNames
+    );
 }

@@ -17,6 +17,7 @@
 - [Send-TCPMessage](#send-tcpmessage)
 - [Set-TCPClientAndStream](#set-tcpclientandstream)
 - [Test-TCPConnection](#test-tcpconnection)
+- [Test-TlsPeerCertificate](#test-tlspeercertificate)
 - [Update-TCPConnection](#update-tcpconnection)
 
 ---
@@ -268,6 +269,16 @@ At least one of `CertPath`, `CertThumbprint`, `CertCN` or `CertIssuer` must be p
 `SslStream`, configures timeouts, and performs client or server authentication
 using the thread-local TLS certificate. On failure it closes the TCP connection.
 
+With -RequirePeerCertificate the connection is mutually authenticated: as a
+server the remote peer must present a client certificate, and in both
+directions the remote certificate is validated by Test-TlsPeerCertificate inside
+a RemoteCertificateValidationCallback. The certificate must chain up to the
+pinned -PeerCACertificate and carry a common name listed in -AllowedPeerNames.
+Peers failing any check are rejected during the TLS handshake, before a single
+application byte is read. Without -RequirePeerCertificate (REST API) the
+previous behavior applies: servers do not request a client certificate and
+clients rely on the default .NET certificate validation.
+
 #### Parameters
 
 **`$Endpoint`**
@@ -282,6 +293,24 @@ using the thread-local TLS certificate. On failure it closes the TCP connection.
 |----------|------------------------|---------------------------------------------|---------|
 | IsClient | System.SwitchParameter | When set perform client-side authentication | $false  |
 
+**`$RequirePeerCertificate`**
+
+| Name                   | Type                   | Description                                                      | Default |
+|------------------------|------------------------|------------------------------------------------------------------|---------|
+| RequirePeerCertificate | System.SwitchParameter | Enforce mutual TLS and validate the remote certificate (CA + CN) | $false  |
+
+**`$PeerCACertificate`**
+
+| Name              | Type                                                           | Description                                        | Default |
+|-------------------|----------------------------------------------------------------|----------------------------------------------------|---------|
+| PeerCACertificate | System.Security.Cryptography.X509Certificates.X509Certificate2 | Pinned CA certificate the remote chain must end at | $null   |
+
+**`$AllowedPeerNames`**
+
+| Name             | Type         | Description                                            | Default |
+|------------------|--------------|--------------------------------------------------------|---------|
+| AllowedPeerNames | System.Array | Common names the remote certificate is allowed to have | @()     |
+
 #### Outputs
 
 None -- Stores the opened SslStream in the global state; result codes are reported via `Write-FunctionReturnValue`.
@@ -292,9 +321,19 @@ None -- Stores the opened SslStream in the global state; result codes are report
 PS> Open-SSLStream -Endpoint 'example.com' -IsClient
 ```
 
+```powershell
+PS> Open-SSLStream -RequirePeerCertificate -PeerCACertificate $IcingaCA -AllowedPeerNames @('icinga-master')
+
+Accepts an incoming connection only from a peer presenting a certificate signed
+by $IcingaCA with the common name icinga-master.
+```
+
 #### Notes
 
 Requires a valid certificate in `(Get-GlobalRuntimeVariable).Private.TCP.Certificate`.
+The validation callback runs synchronously on the calling thread inside
+AuthenticateAsServer / AuthenticateAsClient and resolves -PeerCACertificate and
+-AllowedPeerNames from this function scope.
 
 *Source: [src/Core/TCPStack/Private/Open-SSLStream.ps1](../src/Core/TCPStack/Private/Open-SSLStream.ps1)*
 
@@ -466,6 +505,78 @@ Used by thread health checks and higher-level network monitors.
 
 ---
 
+### Test-TlsPeerCertificate
+
+*Private function*
+
+**Synopsis:** Validate a remote TLS peer certificate against a pinned CA and allowed names
+
+#### Description
+
+Test-TlsPeerCertificate is the authentication gate for mutually authenticated
+TLS connections. It accepts the certificate presented by the remote peer and
+performs three checks, all of which must pass:
+
+1. A certificate was presented at all (anonymous peers are rejected).
+2. The certificate chain builds up to the pinned CA certificate. The chain is
+   built with the CA placed in the chain policy ExtraStore and
+   AllowUnknownCertificateAuthority, so the Icinga CA does not have to be
+   trusted system-wide. Because that flag also tolerates foreign roots, the
+   root element of the built chain is pinned to the CA thumbprint afterwards.
+   Expired or not yet valid certificates fail the chain build.
+3. The certificate common name is one of the allowed endpoint names
+   (case-insensitive comparison).
+
+The function is invoked from the RemoteCertificateValidationCallback inside
+Open-SSLStream, so it runs synchronously on the thread performing the TLS
+handshake. It only uses .NET BCL types and never PowerShell class literals.
+
+#### Parameters
+
+**`$Certificate`**
+
+| Name        | Type                                                          | Description                                   | Default |
+|-------------|---------------------------------------------------------------|-----------------------------------------------|---------|
+| Certificate | System.Security.Cryptography.X509Certificates.X509Certificate | Certificate presented by the remote TLS peer. | $null   |
+
+**`$CACertificate`**
+
+| Name          | Type                                                           | Description                                         | Default |
+|---------------|----------------------------------------------------------------|-----------------------------------------------------|---------|
+| CACertificate | System.Security.Cryptography.X509Certificates.X509Certificate2 | Pinned CA certificate the peer chain must end with. | $null   |
+
+**`$AllowedNames`**
+
+| Name         | Type         | Description                                              | Default |
+|--------------|--------------|----------------------------------------------------------|---------|
+| AllowedNames | System.Array | Common names which are allowed for the remote peer (CN). | @()     |
+
+#### Outputs
+
+System.Boolean -- $true when the peer certificate passed every check, otherwise
+$false. The detailed reason is logged via Write-FunctionReturnValue
+(TlsPeerCertificateMissing 1157, TlsPeerCertificateUntrusted 1158,
+TlsPeerCertificateNameMismatch 1159, TlsPeerCertificateValid 1160,
+TlsPeerCACertificateMissing 1161).
+
+#### Examples
+
+```powershell
+PS> Test-TlsPeerCertificate -Certificate $RemoteCert -CACertificate $IcingaCA -AllowedNames @('icinga-master')
+
+Returns $true only if $RemoteCert is signed by $IcingaCA and carries the common
+name icinga-master.
+```
+
+#### Notes
+
+Revocation is not checked (Icinga PKI does not publish CRLs or OCSP). The
+function never throws for invalid input and fails closed by returning $false.
+
+*Source: [src/Core/TCPStack/Private/Test-TlsPeerCertificate.ps1](../src/Core/TCPStack/Private/Test-TlsPeerCertificate.ps1)*
+
+---
+
 ### Update-TCPConnection
 
 *Private function*
@@ -476,7 +587,8 @@ Used by thread health checks and higher-level network monitors.
 
 `Update-TCPConnection` sets the provided `TcpClient` into the runtime private
 TCP container and calls `Open-SSLStream` to wrap and authenticate the connection
-as client or server depending on the `IsClient` flag.
+as client or server depending on the `IsClient` flag. The peer authentication
+parameters are forwarded unchanged to `Open-SSLStream`.
 
 #### Parameters
 
@@ -497,6 +609,24 @@ as client or server depending on the `IsClient` flag.
 | Name     | Type                   | Description                                     | Default |
 |----------|------------------------|-------------------------------------------------|---------|
 | IsClient | System.SwitchParameter | When set perform client-side SSL authentication | $false  |
+
+**`$RequirePeerCertificate`**
+
+| Name                   | Type                   | Description                                                      | Default |
+|------------------------|------------------------|------------------------------------------------------------------|---------|
+| RequirePeerCertificate | System.SwitchParameter | Enforce mutual TLS and validate the remote certificate (CA + CN) | $false  |
+
+**`$PeerCACertificate`**
+
+| Name              | Type                                                           | Description                                        | Default |
+|-------------------|----------------------------------------------------------------|----------------------------------------------------|---------|
+| PeerCACertificate | System.Security.Cryptography.X509Certificates.X509Certificate2 | Pinned CA certificate the remote chain must end at | $null   |
+
+**`$AllowedPeerNames`**
+
+| Name             | Type         | Description                                            | Default |
+|------------------|--------------|--------------------------------------------------------|---------|
+| AllowedPeerNames | System.Array | Common names the remote certificate is allowed to have | @()     |
 
 #### Outputs
 

@@ -346,6 +346,40 @@ function Set-InternalExitCodes()
             'Severity' = 'Info';
             'Area'     = 'TcpStack';
         };
+        'TlsPeerCertificateMissing' = @{
+            'Code'        = 1157;
+            'Message'     = 'The remote peer did not present a TLS certificate and was rejected.';
+            'Severity'    = 'Warning';
+            'Area'        = 'TcpStack';
+            'Description' = 'Peer certificate authentication is mandatory for this connection. Anonymous TLS peers are rejected during the handshake before any data is processed.';
+        };
+        'TlsPeerCertificateUntrusted' = @{
+            'Code'        = 1158;
+            'Message'     = 'The TLS certificate of the remote peer is not signed by the trusted CA and was rejected.';
+            'Severity'    = 'Warning';
+            'Area'        = 'TcpStack';
+            'Description' = 'The certificate chain of the remote peer could not be built up to the pinned CA certificate, or the certificate is expired or not yet valid.';
+        };
+        'TlsPeerCertificateNameMismatch' = @{
+            'Code'        = 1159;
+            'Message'     = 'The common name of the remote peer TLS certificate is not an allowed endpoint name and was rejected.';
+            'Severity'    = 'Warning';
+            'Area'        = 'TcpStack';
+            'Description' = 'The certificate is signed by the trusted CA, but its common name does not match any of the configured endpoint names allowed to connect.';
+        };
+        'TlsPeerCertificateValid' = @{
+            'Code'     = 1160;
+            'Message'  = 'The TLS certificate of the remote peer was validated successfully.';
+            'Severity' = 'Debug';
+            'Area'     = 'TcpStack';
+        };
+        'TlsPeerCACertificateMissing' = @{
+            'Code'        = 1161;
+            'Message'     = 'No CA certificate was provided to validate the remote peer TLS certificate.';
+            'Severity'    = 'Error';
+            'Area'        = 'TcpStack';
+            'Description' = 'Peer certificate validation requires a pinned CA certificate. The connection was rejected because no CA certificate was available.';
+        };
         'IPAddressLookupEmpty' = @{
             'Code'     = 1332;
             'Message'  = 'The given address for IP lookup is empty.';
@@ -1417,6 +1451,59 @@ function Set-InternalExitCodes()
             'Severity'    = 'Debug';
             'Area'        = 'IcingaProtocol';
             'Description' = 'Telemetry event recorded after executing a PowerShell or binary check command via the Icinga protocol worker.';
+        };
+        'IcingaCACertificateNotFound' = @{
+            'Code'        = 50026;
+            'Message'     = 'The Icinga CA certificate required to authenticate Icinga peers was not found';
+            'Severity'    = 'Error';
+            'Area'        = 'IcingaProtocol';
+            'Description' = 'Icinga for Windows authenticates every Icinga Protocol peer against the Icinga CA (subject CN=Icinga CA). On Windows it is read from Cert:\LocalMachine\Root with ca.crt inside the Certificates directory as fallback, on Linux and macOS from ca.crt. Import the CA with Import-IcingaCertAuthority. Until then, all incoming and outgoing Icinga Protocol connections are rejected.';
+        };
+        'IcingaCACertificateLoadFailed' = @{
+            'Code'        = 50027;
+            'Message'     = 'The Icinga CA certificate could not be loaded';
+            'Severity'    = 'Error';
+            'Area'        = 'IcingaProtocol';
+            'Description' = 'No Icinga CA was found in the certificate store, and the ca.crt file inside the Certificates directory is not a valid PEM or DER encoded X.509 certificate. Re-import the CA with Import-IcingaCertAuthority.';
+        };
+        'IcingaCACertificateLoaded' = @{
+            'Code'     = 50028;
+            'Message'  = 'The Icinga CA certificate was loaded successfully';
+            'Severity' = 'Debug';
+            'Area'     = 'IcingaProtocol';
+        };
+        'IcingaProtocolPeerNamesEmpty' = @{
+            'Code'        = 50029;
+            'Message'     = 'No Icinga endpoint names are configured which are allowed to connect';
+            'Severity'    = 'Error';
+            'Area'        = 'IcingaProtocol';
+            'Description' = 'Incoming Icinga Protocol connections are only accepted from peers whose certificate common name matches a configured endpoint. Configure at least one endpoint with New-IcingaProtocolEnvironment.';
+        };
+        'IcingaProtocolHandshakeRegistered' = @{
+            'Code'     = 50030;
+            'Message'  = 'Registered an incoming Icinga Protocol connection as pending TLS handshake';
+            'Severity' = 'Debug';
+            'Area'     = 'IcingaProtocol';
+        };
+        'IcingaProtocolHandshakeReleased' = @{
+            'Code'     = 50031;
+            'Message'  = 'Released a pending Icinga Protocol TLS handshake after it finished';
+            'Severity' = 'Debug';
+            'Area'     = 'IcingaProtocol';
+        };
+        'IcingaProtocolHandshakeTimedOut' = @{
+            'Code'        = 50032;
+            'Message'     = 'Closed an incoming Icinga Protocol connection which did not complete the TLS handshake in time';
+            'Severity'    = 'Warning';
+            'Area'        = 'IcingaProtocol';
+            'Description' = 'Unauthenticated peers must finish the mutual TLS handshake within Config.HandshakeTimeout seconds (default 10). Frequent occurrences indicate slow or stalled clients, or an attempt to exhaust the listener with idle connections.';
+        };
+        'IcingaProtocolHandshakeEvicted' = @{
+            'Code'        = 50033;
+            'Message'     = 'Closed the oldest pending Icinga Protocol TLS handshake to accept a new connection';
+            'Severity'    = 'Warning';
+            'Area'        = 'IcingaProtocol';
+            'Description' = 'The number of concurrent unauthenticated connections is limited per source address (Config.MaxPendingHandshakesPerAddress, default 2) and in total (Config.MaxPendingHandshakes, default 16). Frequent occurrences indicate a connection flood against the Icinga Protocol listener; restrict TCP 5665 to the parent endpoint addresses in the firewall.';
         };
         'InstallerHostnameMissing' = @{
             'Code'        = 7000;
